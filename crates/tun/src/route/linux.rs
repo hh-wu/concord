@@ -348,6 +348,7 @@ mod netlink {
     };
     use rtnetlink::packet_route::{AddressFamily, RouteNetlinkMessage};
     use rtnetlink::{Handle, IpVersion, RouteMessageBuilder};
+    use socket2::{Domain, Socket, Type};
     use tokio::task::JoinHandle;
 
     use super::super::{
@@ -587,29 +588,8 @@ mod netlink {
                     libc::ESRCH,
                 )
                 .map(drop),
-                (Op::Add, Step::Rule(rule)) => {
-                    let priority = match rule.priority {
-                        RulePriority::Fixed(priority) => Some(priority),
-                        RulePriority::FromTable => dump_version(&self.handle, rule.family)
-                            .await
-                            .ok()
-                            .map(|rules| {
-                                super::next_rule_priority(rules.iter().filter_map(rule_priority))
-                            }),
-                    };
-                    let mut message = rule_selector(rule);
-                    if let Some(priority) = priority {
-                        message.attributes.push(RuleAttribute::Priority(priority));
-                    }
-                    let mut request = self.handle.rule().add();
-                    *request.message_mut() = message;
-                    request.execute().await.map_err(nl_error)
-                }
-                (Op::Delete, Step::Rule(rule)) => gone_is_done(
-                    self.handle.rule().del(rule_selector(rule)).execute().await,
-                    libc::ENOENT,
-                )
-                .map(drop),
+                (Op::Add, Step::Rule(rule)) => Rules(&self.handle).add(rule).await,
+                (Op::Delete, Step::Rule(rule)) => Rules(&self.handle).remove(rule).await,
                 (
                     op,
                     Step::Dns {
@@ -663,6 +643,62 @@ mod netlink {
 
     struct Rules<'a>(&'a Handle);
 
+    impl Rules<'_> {
+        async fn add(&self, rule: &RuleSpec) -> io::Result<()> {
+            let priority = match rule.priority {
+                RulePriority::Fixed(priority) => Some(priority),
+                RulePriority::FromTable => dump_version(self.0, rule.family)
+                    .await
+                    .ok()
+                    .map(|rules| super::next_rule_priority(rules.iter().filter_map(rule_priority))),
+            };
+            let mut message = rule_selector(rule);
+            if let Some(priority) = priority {
+                message.attributes.push(RuleAttribute::Priority(priority));
+            }
+            let mut request = self.0.rule().add();
+            *request.message_mut() = message;
+            let added = request.execute().await.map_err(nl_error);
+            unless_ipv6_is_absent(rule.family, Some(&rule.action), added)
+        }
+
+        async fn remove(&self, rule: &RuleSpec) -> io::Result<()> {
+            let request = self.0.rule().del(rule_selector(rule));
+            let removed = gone_is_done(request.execute().await, libc::ENOENT);
+            unless_ipv6_is_absent(rule.family, None, removed).map(drop)
+        }
+    }
+
+    /// A kernel without IPv6 holds no IPv6 rules and has no IPv6 traffic for one to block.
+    fn unless_ipv6_is_absent<T: Default>(
+        family: Family,
+        added: Option<&RuleAction>,
+        result: io::Result<T>,
+    ) -> io::Result<T> {
+        match result {
+            Err(err) if shows_no_ipv6(family, added, &err, &open_ipv6_socket()) => Ok(T::default()),
+            other => other,
+        }
+    }
+
+    fn open_ipv6_socket() -> io::Result<()> {
+        Socket::new(Domain::IPV6, Type::DGRAM, None).map(drop)
+    }
+
+    /// A kernel with IPv6 and no IPv6 rule handler refuses the same requests, and opens the socket.
+    fn shows_no_ipv6(
+        family: Family,
+        added: Option<&RuleAction>,
+        request: &io::Error,
+        socket: &io::Result<()>,
+    ) -> bool {
+        let unsupported = |err: &io::Error| err.raw_os_error() == Some(libc::EAFNOSUPPORT);
+        family == Family::V6
+            && matches!(added, None | Some(RuleAction::Unreachable))
+            && unsupported(request)
+            && socket.as_ref().is_err_and(unsupported)
+    }
+
     #[async_trait]
     impl RuleTable for Rules<'_> {
         type Rule = RuleMessage;
@@ -670,7 +706,8 @@ mod netlink {
         async fn list(&mut self) -> io::Result<Vec<(u32, RuleMessage)>> {
             let mut listed = Vec::new();
             for family in [Family::V4, Family::V6] {
-                let dumped = dump_version(self.0, family).await?;
+                let dumped =
+                    unless_ipv6_is_absent(family, None, dump_version(self.0, family).await)?;
                 listed.extend(
                     dumped
                         .into_iter()
@@ -795,6 +832,29 @@ mod netlink {
         #[tokio::test]
         async fn a_link_that_is_gone_is_not_reverted() {
             run_dns("/bin/false", Op::Delete, NO_LINK).await.unwrap();
+        }
+
+        #[test]
+        fn no_ipv6_is_an_ipv6_request_and_an_ipv6_socket_both_refused_for_the_family() {
+            let shows_for = |family, added, request, socket: Option<i32>| {
+                let socket = socket.map_or(Ok(()), |code| Err(io::Error::from_raw_os_error(code)));
+                shows_no_ipv6(
+                    family,
+                    added,
+                    &io::Error::from_raw_os_error(request),
+                    &socket,
+                )
+            };
+            let shows = |family, request, socket| shows_for(family, None, request, socket);
+            let (unsupported, denied) = (libc::EAFNOSUPPORT, libc::EACCES);
+            assert!(shows(Family::V6, unsupported, Some(unsupported)));
+            assert!(!shows(Family::V4, unsupported, Some(unsupported)));
+            assert!(!shows(Family::V6, denied, Some(unsupported)));
+            assert!(!shows(Family::V6, unsupported, None));
+            assert!(!shows(Family::V6, unsupported, Some(denied)));
+            let add = |action| shows_for(Family::V6, Some(action), unsupported, Some(unsupported));
+            assert!(add(&RuleAction::Unreachable));
+            assert!(!add(&RuleAction::Table(2022)));
         }
 
         fn ip(args: &[&str]) {
