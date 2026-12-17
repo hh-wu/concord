@@ -144,6 +144,23 @@ async fn mitm_rebuild_inherits_arbiter_pressure_without_resurrecting_or_downgrad
 }
 
 #[tokio::test]
+async fn manual_release_drains_pools_without_resetting_outbounds() {
+    let _guard = PROCESS_PRESSURE_LOCK.lock().await;
+    let fx = EngineFixture::new_async().await;
+    fx.setup_yaml("mixed-port: 0\n", CoreOptions::default())
+        .await;
+    let resets = fx.install_spy_outbounds();
+    let tun_pool = concord_tun::testing::registered_chunk_pool();
+    seed_all_pools(&tun_pool);
+
+    fx.engine.release_memory();
+
+    assert_eq!(resets.load(Ordering::SeqCst), 0);
+    assert_all_pools_drained(&tun_pool);
+    fx.engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn watchdog_closes_connections_resets_outbounds_clears_dns_and_drains_pools() {
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;
     let dns_queries = Arc::new(AtomicUsize::new(0));

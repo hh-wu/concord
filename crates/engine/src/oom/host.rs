@@ -55,15 +55,8 @@ impl Drop for Engine {
 
 impl Engine {
     pub fn release_memory(&self) {
-        self.reset_outbound_sessions();
         release_shared_pools();
         concord_platform::release_free_memory();
-    }
-
-    pub(crate) fn reset_outbound_sessions(&self) {
-        if let Some(outbounds) = self.outbounds() {
-            outbounds.reset_sessions();
-        }
     }
 
     pub fn set_pressure(&self, level: i32) {

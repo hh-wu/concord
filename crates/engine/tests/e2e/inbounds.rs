@@ -564,6 +564,29 @@ async fn a_quic_listener_whose_obfuscation_changes_serves_the_new_key_after_a_re
     rig.engine.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_manual_memory_release_leaves_a_pooled_stream_in_use_open() {
+    let tcp = tcp_echo().await;
+    let (listener, client, _) = protocol_cases(port_to_bind_later())
+        .into_iter()
+        .find(|(listener, ..)| listener.contains("type: anytls"))
+        .unwrap();
+    let rig = Rig::new();
+    rig.apply(&format!(
+        "proxies:\n  - {client}\nlisteners:\n  - {listener}\nrules:\n  - IN-NAME,in,DIRECT\n  - MATCH,out\n"
+    ))
+    .await
+    .unwrap();
+    rig.engine.start_listeners().await;
+    let mut stream = echoed(&rig, tcp)
+        .await
+        .unwrap_or_else(|err| panic!("before the release: {err}\n{}", flows(&rig)));
+
+    rig.engine.release_memory();
+    round_trip(&mut stream).await;
+    rig.engine.shutdown().await;
+}
+
 async fn echoed(rig: &Rig, target: SocketAddr) -> std::io::Result<TcpStream> {
     let mut stream = socks_connect(rig.mixed, target).await?;
     stream.write_all(b"ping").await?;
