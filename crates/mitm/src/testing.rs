@@ -305,6 +305,7 @@ pub(crate) fn flow_of(kind: InboundKind, dst: Address) -> InterceptFlow {
         },
         host,
         sniffed: false,
+        dialed: None,
         dst_ip,
         port,
         timing: ConnTiming::start(),

@@ -82,6 +82,7 @@ impl FlowState {
         let mut state = FlowState::new(flow.meta.clone());
         if flow.sniffed {
             state.sniff_host = flow.host.clone();
+            state.host = flow.dialed.clone();
         } else if flow.host.is_some() {
             state.host = flow.host.clone();
         }
@@ -98,6 +99,7 @@ impl FlowState {
             meta: self.meta.clone(),
             host: self.rule_host().cloned(),
             sniffed: self.sniff_host.is_some(),
+            dialed: self.sniff_host.as_ref().and(self.host.clone()),
             dst_ip: self.dst_ip,
             port: self.port,
             timing: self.timing.clone(),
@@ -430,6 +432,17 @@ mod tests {
         assert_eq!(flow.route_state().host.as_deref(), Some("b.example"));
         assert_eq!(flow.remote_address().domain(), Some("a.example"));
         assert_eq!(flow.remote_text(), "a.example:443");
+    }
+
+    #[test]
+    fn an_intercepted_flow_keeps_the_name_a_sniffer_left_it_to_be_dialed_by() {
+        let mut flow = state(Address::new("198.18.0.5", 443));
+        flow.host = Some(Host::const_new("a.example"));
+        flow.dst_ip = None;
+        flow.sniff_host = Some(Host::const_new("b.example"));
+        let upstream = FlowState::of_intercept(&flow.intercept());
+        assert_eq!(upstream.route_state().host.as_deref(), Some("b.example"));
+        assert_eq!(upstream.remote_address().domain(), Some("a.example"));
     }
 
     #[test]

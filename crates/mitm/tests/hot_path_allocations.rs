@@ -189,6 +189,7 @@ async fn per_exchange(body: usize, rules: serde_json::Value) -> Counts {
             Address::Socket(_) => None,
         },
         sniffed: false,
+        dialed: None,
         dst_ip: None,
         port: 80,
         timing: ConnTiming::start(),

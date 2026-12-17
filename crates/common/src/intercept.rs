@@ -14,6 +14,9 @@ pub struct InterceptFlow {
     pub meta: FlowMeta,
     pub host: Option<Host>,
     pub sniffed: bool,
+    /// The name the flow is dialed by when `host` is a sniffed one, which is `host` itself
+    /// only if the sniffer overrode the destination.
+    pub dialed: Option<Host>,
     pub dst_ip: Option<IpAddr>,
     pub port: u16,
     /// The client flow's timing, which the connections dialed for it take as their own.
@@ -43,6 +46,7 @@ impl InterceptFlow {
             meta,
             host,
             sniffed: false,
+            dialed: None,
             dst_ip,
             port,
             timing: self.timing.clone(),
@@ -278,6 +282,7 @@ mod tests {
                 },
                 host: Some("example.test".into()),
                 sniffed: false,
+                dialed: None,
                 dst_ip: None,
                 port: 443,
                 timing: ConnTiming::default(),

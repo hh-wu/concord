@@ -49,6 +49,7 @@ pub(crate) fn task_flow(host: &str, port: u16) -> InterceptFlow {
         meta,
         host,
         sniffed: false,
+        dialed: None,
         dst_ip,
         port,
         timing: ConnTiming::start(),

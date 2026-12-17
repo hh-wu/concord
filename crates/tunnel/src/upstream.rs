@@ -220,3 +220,105 @@ impl UpstreamDialer for TunnelUpstream {
         Some(conn)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use concord_common::sync::lock;
+    use concord_common::{Address, BoxStream, FlowMeta, InboundInfo, InboundKind, NullSink};
+    use concord_net::LoopbackGuard;
+    use tokio::io::AsyncWriteExt as _;
+
+    use crate::intercept::{
+        ConnInterceptor, InterceptFlow, Offer, UpstreamDialer, UpstreamRequest,
+    };
+    use crate::runtime::Tunnel;
+    use crate::sniff::testkit::{always, make_client_hello, make_tls_records};
+    use crate::sniff::{Dispatcher, DispatcherConfig, SnifferEntry, SnifferKind};
+    use crate::table::ConnTable;
+    use crate::udp::tests::lifecycle::{GateOutbound, test_runtime_with_profile};
+
+    struct Dials(Arc<dyn UpstreamDialer>);
+
+    #[async_trait::async_trait]
+    impl ConnInterceptor for Dials {
+        async fn offer(&self, flow: &InterceptFlow, _stream: BoxStream, _head: Vec<u8>) -> Offer {
+            let request = UpstreamRequest {
+                flow: flow.clone(),
+                hold: false,
+                http: None,
+            };
+            let _ = self.0.dial(request).await;
+            Offer::Taken
+        }
+
+        fn drop_quic(&self, _flow: &InterceptFlow) -> bool {
+            false
+        }
+    }
+
+    async fn dialed_for(dst: Address, override_dest: bool) -> Vec<Address> {
+        let tunnel = Tunnel::new(
+            ConnTable::new(Arc::new(NullSink), crate::test_tasks()),
+            LoopbackGuard::new(false),
+            crate::test_tasks(),
+        );
+        let outbound = GateOutbound::arc(false, []);
+        let sniffer = Dispatcher::new(DispatcherConfig {
+            enable: true,
+            sniffers: vec![SnifferEntry {
+                kind: SnifferKind::Tls,
+                ports: Vec::new(),
+                override_dest,
+            }],
+            force_domain: dst.domain().map(|_| always()).into_iter().collect(),
+            parse_pure_ip: true,
+            ..Default::default()
+        });
+        let _runtime = test_runtime_with_profile(
+            &tunnel,
+            tunnel.inner(),
+            outbound.clone(),
+            sniffer,
+            concord_config::Profile::rejected_empty(),
+        );
+        tunnel.set_interceptor(Arc::new(Dials(tunnel.upstream_dialer())));
+        let meta = FlowMeta {
+            dscp: 0,
+            network: concord_common::Network::Tcp,
+            inbound: InboundInfo::new(InboundKind::Socks5),
+            src: "10.0.0.1:40000".parse().unwrap(),
+            dst,
+        };
+        let (mut client, far) = tokio::io::duplex(4096);
+        let hello = make_tls_records(&make_client_hello("sniffed.example", 0), &[]);
+        client.write_all(&hello).await.unwrap();
+        crate::tcp::handle(tunnel.inner().clone(), meta, Box::new(far), None).await;
+        lock(&outbound.targets).clone()
+    }
+
+    #[tokio::test]
+    async fn an_intercepted_address_is_dialed_by_the_name_that_overrode_it() {
+        assert_eq!(
+            dialed_for(Address::new("203.0.113.7", 443), true).await,
+            [Address::new("sniffed.example", 443)]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_intercepted_name_is_replaced_by_the_name_that_overrode_it() {
+        assert_eq!(
+            dialed_for(Address::new("named.example", 443), true).await,
+            [Address::new("sniffed.example", 443)]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_intercepted_flow_keeps_its_destination_without_an_override() {
+        for dst in ["203.0.113.7", "named.example"] {
+            let dst = Address::new(dst, 443);
+            assert_eq!(dialed_for(dst.clone(), false).await, [dst]);
+        }
+    }
+}
