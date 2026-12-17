@@ -293,11 +293,7 @@ pub(super) fn deliver(
     }
 }
 
-fn prepare_flow_state(
-    inner: &Inner,
-    runtime: &Runtime,
-    meta: FlowMeta,
-) -> Option<(FlowState, Option<QuicPlan>)> {
+fn prepare_flow_state(runtime: &Runtime, meta: FlowMeta) -> Option<(FlowState, Option<QuicPlan>)> {
     let mut state = FlowState::new(meta);
     if !state.valid() {
         tracing::warn!(
@@ -307,14 +303,8 @@ fn prepare_flow_state(
         );
         return None;
     }
-    let mut handled = state.clone();
-    if let Err(err) = pre_handle(&mut handled, &runtime.dns) {
+    if let Err(err) = pre_handle(&mut state.clone(), &runtime.dns) {
         tracing::debug!("[Metadata PreHandle] error: {err}");
-        return None;
-    }
-    if let Some(slot) = inner.interceptor.load_full()
-        && slot.0.drop_quic(&handled.intercept())
-    {
         return None;
     }
 
@@ -348,7 +338,7 @@ fn start_flow(
     payload: UdpPayload<'_>,
     reply: Arc<dyn UdpReply>,
 ) {
-    let Some((state, plan)) = prepare_flow_state(inner, &runtime, meta) else {
+    let Some((state, plan)) = prepare_flow_state(&runtime, meta) else {
         return;
     };
     let epoch = CloseEpoch::capture(inner);
@@ -386,6 +376,11 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
             return Ok(());
         }
         let _ = pre_handle(&mut init.state, &init.runtime.dns);
+        if let Some(slot) = inner.interceptor.load_full()
+            && slot.0.drop_quic(&init.state.intercept())
+        {
+            return Err(io::Error::other("QUIC dropped for MITM"));
+        }
         connect(&inner, &mut init).await
     };
     let set_up = until_cancelled(&closing, set_up);

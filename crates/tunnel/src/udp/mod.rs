@@ -492,6 +492,7 @@ pub(crate) mod tests {
     mod alloc;
     mod assoc;
     pub(crate) mod lifecycle;
+    mod quic_block;
 
     #[tokio::test]
     async fn a_flow_named_by_its_connection_follows_the_client_and_no_other_connection() {

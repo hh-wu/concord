@@ -799,7 +799,7 @@ async fn forwarded_udp_reuse_admits_each_flow_even_at_the_same_ip() {
     forwarded_udp_case(Withdrawal::Reuse).await;
 }
 
-fn quic_dispatcher() -> Dispatcher {
+pub(super) fn quic_dispatcher() -> Dispatcher {
     Dispatcher::new(quic_config())
 }
 
@@ -1043,7 +1043,7 @@ pub(crate) fn test_runtime(
     )
 }
 
-fn test_runtime_with_sniffer(
+pub(super) fn test_runtime_with_sniffer(
     tunnel: &Tunnel,
     inner: &Arc<Inner>,
     outbound: Arc<dyn Outbound>,
