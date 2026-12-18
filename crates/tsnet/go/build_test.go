@@ -18,7 +18,7 @@ import (
 // stops gating: log upload and the system proxy among them.
 func TestTheBuildLinksOnlyTheTailscaleFeaturesThisLibraryChose(t *testing.T) {
 	enabled := strings.Fields(`BakedRoots C2N Conn25 DNS Health IPNBus NATTraversal OAuthKey
-		PeerAPIClient PeerAPIServer PortMapper RouteCheck Serve TailnetLock UDPTransport
+		PeerAPIClient PeerAPIServer PortMapper RouteCheck TailnetLock UDPTransport
 		UseExitNode UseRoutes`)
 	packages := strings.Fields(`c2n condlite/expvar oauthkey portmapper`)
 	raw, err := os.ReadFile("omit-tags.txt")

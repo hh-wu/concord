@@ -345,7 +345,7 @@ mod tests {
     }
 
     fn target(tun: &TunConfig, redirect: Option<Redirect>) -> DesiredTun {
-        DesiredTun::of(tun, None, true, Ok(redirect))
+        DesiredTun::of(tun, None, true, Ok(redirect), false)
     }
 
     fn redirecting() -> TunConfig {
