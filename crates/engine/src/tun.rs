@@ -191,6 +191,31 @@ pub(crate) fn options_of(config: &TunConfig, inet4: Option<Prefix>, ipv6: bool) 
     }
 }
 
+/// Keeps Tailscale's IPv6 ULA prefix (`fd7a:115c:a1e0::/48`) routed into TUN when the broad
+/// private-route exclusion `fc00::/7` is present alongside an enabled embedded Tailscale node,
+/// while still honouring an explicit exclusion of `fd7a:115c:a1e0::/48`.
+pub(crate) fn preserve_tailscale_ipv6(excludes: Vec<Prefix>) -> Vec<Prefix> {
+    let (Some(ula), Some(tailscale)) = (
+        Prefix::parse("fc00::/7"),
+        Prefix::parse("fd7a:115c:a1e0::/48"),
+    ) else {
+        return excludes;
+    };
+    if !excludes.contains(&ula) || excludes.contains(&tailscale) {
+        return excludes;
+    }
+    let split = concord_tun::route::subtract(&[ula], &[tailscale]);
+    let mut out = Vec::with_capacity(excludes.len().saturating_add(split.len()));
+    for prefix in excludes {
+        if prefix == ula {
+            out.extend_from_slice(&split);
+        } else {
+            out.push(prefix);
+        }
+    }
+    out
+}
+
 /// `tun.Start`: how to run the descriptor the Android service hands over.
 #[cfg(unix)]
 pub(crate) fn vpn_options(
@@ -519,5 +544,19 @@ mod tests {
                 assert_eq!(set.contains(ip), linear, "case={entries:?} ip={ip}");
             }
         }
+    }
+
+    #[test]
+    fn preserve_tailscale_ipv6_splits_ula_without_overriding_explicit_exclude() {
+        let ula = Prefix::parse("fc00::/7").unwrap();
+        let ts = Prefix::parse("fd7a:115c:a1e0::/48").unwrap();
+        let kept = preserve_tailscale_ipv6(vec![ula]);
+        let ts_peer: IpAddr = "fd7a:115c:a1e0::1".parse().unwrap();
+        let other_ula: IpAddr = "fd00::1".parse().unwrap();
+        assert!(!kept.iter().any(|p| p.contains(ts_peer)));
+        assert!(kept.iter().any(|p| p.contains(other_ula)));
+
+        let explicit = preserve_tailscale_ipv6(vec![ula, ts]);
+        assert!(explicit.iter().any(|p| p.contains(ts_peer)));
     }
 }

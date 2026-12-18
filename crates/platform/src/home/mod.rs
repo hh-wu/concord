@@ -476,6 +476,43 @@ impl HomeDir {
         }
     }
 
+    /// Creates a directory restricted to the owner (`0o700` on Unix) for sensitive state such as
+    /// Tailscale keys.
+    pub fn create_private_dir_all(&self, path: impl AsRef<Path>) -> io::Result<()> {
+        match self.resolve(path)? {
+            Resolved::Plain(confined) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+                    std::fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(&confined)?;
+                    std::fs::set_permissions(&confined, std::fs::Permissions::from_mode(0o700))?;
+                    Ok(())
+                }
+                #[cfg(not(unix))]
+                {
+                    std::fs::create_dir_all(confined)
+                }
+            }
+            #[cfg(unix)]
+            Resolved::Unix { base, names, owner } => {
+                use std::os::fd::AsRawFd;
+                let fd = secure::open_dir_mode(base, &names, Some(*owner), 0o700)?;
+                // SAFETY: `fd` is a live directory descriptor opened without following symlinks.
+                if unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            }
+            #[cfg(windows)]
+            Resolved::Windows { base, names, guard } => {
+                win_secure::create_dir_all(&base, &names, guard)
+            }
+        }
+    }
+
     /// Reads a caller-supplied file of at most `limit` bytes according to `scope`.
     ///
     /// - [`CallerScope::Standalone`]: reads `path` directly.

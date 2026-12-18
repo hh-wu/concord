@@ -18,7 +18,7 @@ pub struct MeshConfig {
 
 /// mihomo's tailscale node keys, less the ones only a proxy has (`name`, `udp`, `ip-version`).
 /// `state_dir` is as written; the engine resolves it against the home directory.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct TailscaleMesh {
     pub hostname: String,
     pub auth_key: String,
@@ -31,6 +31,34 @@ pub struct TailscaleMesh {
     pub dialer_proxy: String,
     pub interface_name: String,
     pub routing_mark: u32,
+}
+
+impl std::fmt::Debug for TailscaleMesh {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TailscaleMesh")
+            .field("hostname", &self.hostname)
+            .field(
+                "auth_key",
+                &if self.auth_key.is_empty() {
+                    ""
+                } else {
+                    "[REDACTED]"
+                },
+            )
+            .field("control_url", &self.control_url)
+            .field("state_dir", &self.state_dir)
+            .field("ephemeral", &self.ephemeral)
+            .field("accept_routes", &self.accept_routes)
+            .field("exit_node", &self.exit_node)
+            .field(
+                "exit_node_allow_lan_access",
+                &self.exit_node_allow_lan_access,
+            )
+            .field("dialer_proxy", &self.dialer_proxy)
+            .field("interface_name", &self.interface_name)
+            .field("routing_mark", &self.routing_mark)
+            .finish()
+    }
 }
 
 impl MeshConfig {
@@ -144,6 +172,23 @@ fn names_a_server(url: &str) -> bool {
         && port.is_some_and(|port| port.is_empty() || uri.port_u16().is_some())
 }
 
+/// Strips userinfo, query, and fragment before placing a rejected control URL into errors/logs.
+fn redact_control_url(raw: &str) -> String {
+    let base = raw.split(['?', '#']).next().unwrap_or(raw);
+    let Some((scheme, rest)) = base.split_once("://") else {
+        return "[redacted]".to_string();
+    };
+    let (authority, tail) = match rest.find('/') {
+        Some(idx) => rest.split_at(idx),
+        None => (rest, ""),
+    };
+    let host_part = match authority.rsplit_once('@') {
+        Some((_, host)) => format!("[REDACTED]@{host}"),
+        None => authority.to_string(),
+    };
+    format!("{scheme}://{host_part}{tail}")
+}
+
 impl TailscaleMesh {
     fn read(f: &mut Fields<'_>) -> Result<Option<TailscaleMesh>> {
         let enable = f.boolean("enable")?;
@@ -170,8 +215,9 @@ impl TailscaleMesh {
                     "'mesh.tailscale.control-url' is missing the http:// or https:// prefix",
                 ));
             }
+            let safe = redact_control_url(url);
             return Err(ConfigError::new(format!(
-                "'mesh.tailscale.control-url' must be an http or https URL, got {url:?}"
+                "'mesh.tailscale.control-url' must be an http or https URL, got {safe:?}"
             )));
         }
         if mesh.dialer_proxy == TAILSCALE {
@@ -332,13 +378,29 @@ mod tests {
     }
 
     #[test]
-    fn a_rejected_control_url_is_quoted_in_full() {
+    fn a_rejected_control_url_redacts_userinfo_and_query() {
         let url = "https://alice:secret@[fd7a::1]:8443/private?key=value#fragment";
         let err = read(json!({"tailscale": {"control-url": url}})).unwrap_err();
+        let message = err.to_string();
+        assert!(!message.contains("alice"));
+        assert!(!message.contains("secret"));
+        assert!(!message.contains("key=value"));
+        assert!(!message.contains("fragment"));
         assert_eq!(
-            err.to_string(),
-            format!("'mesh.tailscale.control-url' must be an http or https URL, got {url:?}")
+            message,
+            "'mesh.tailscale.control-url' must be an http or https URL, got \"https://[REDACTED]@[fd7a::1]:8443/private\""
         );
+    }
+
+    #[test]
+    fn debug_redacts_auth_key() {
+        let mesh = TailscaleMesh {
+            auth_key: "tskey-auth-super-secret".to_string(),
+            ..TailscaleMesh::default()
+        };
+        let formatted = format!("{mesh:?}");
+        assert!(!formatted.contains("tskey-auth-super-secret"));
+        assert!(formatted.contains("[REDACTED]"));
     }
 
     #[test]

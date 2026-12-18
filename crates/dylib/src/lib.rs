@@ -335,7 +335,86 @@ fn private_dir(dir: &Path) -> io::Result<()> {
 
 #[cfg(windows)]
 fn owned(path: &Path) -> bool {
-    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
+    if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
+        return false;
+    }
+    is_owned_by_current_user(path)
+}
+
+#[cfg(windows)]
+fn is_owned_by_current_user(path: &Path) -> bool {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, LocalFree};
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        EqualSid, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        TOKEN_QUERY, TOKEN_USER, TokenUser,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token: HANDLE = std::ptr::null_mut();
+    // SAFETY: GetCurrentProcess returns a pseudo-handle; `token` is closed before returning.
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        return false;
+    }
+    let mut token_len = 0u32;
+    // SAFETY: querying required buffer size with null pointer and zero length.
+    unsafe {
+        GetTokenInformation(token, TokenUser, std::ptr::null_mut(), 0, &mut token_len);
+    }
+    if token_len == 0 {
+        // SAFETY: `token` was opened above.
+        unsafe { CloseHandle(token) };
+        return false;
+    }
+    let mut token_buf = vec![0u64; (token_len as usize).div_ceil(8)];
+    // SAFETY: `token_buf` is 8-byte aligned and at least `token_len` bytes long.
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenUser,
+            token_buf.as_mut_ptr().cast::<c_void>(),
+            token_len,
+            &mut token_len,
+        )
+    } != 0;
+    // SAFETY: `token` was opened above and is not used after this.
+    unsafe { CloseHandle(token) };
+    if !ok {
+        return false;
+    }
+    // SAFETY: successful `GetTokenInformation(TokenUser)` initializes `TOKEN_USER` at start.
+    let self_sid = unsafe { (*(token_buf.as_ptr().cast::<TOKEN_USER>())).User.Sid };
+    if self_sid.is_null() {
+        return false;
+    }
+
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut owner_sid: *mut c_void = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: `wide` is NUL-terminated; `owner_sid` points into `sd`, freed below.
+    let status = unsafe {
+        GetNamedSecurityInfoW(
+            wide.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION,
+            &mut owner_sid,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    let same = status == ERROR_SUCCESS
+        && !owner_sid.is_null()
+        // SAFETY: both SIDs are valid pointers from OS security structures still alive.
+        && unsafe { EqualSid(owner_sid, self_sid) } != 0;
+    if !sd.is_null() {
+        // SAFETY: `sd` came from `GetNamedSecurityInfoW`.
+        unsafe { LocalFree(sd) };
+    }
+    same
 }
 
 /// A protected DACL for SYSTEM, Administrators and the directory's owner, inherited by the copy:

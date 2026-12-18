@@ -735,7 +735,12 @@ func (c *Client) dialRegion(ctx context.Context, reg *tailcfg.DERPRegion) (net.C
 func (c *Client) tlsClient(nc net.Conn, node *tailcfg.DERPNode) *tls.Conn {
 	var tlsConf *tls.Config
 	if c.TLSConfig != nil {
-		tlsConf = c.TLSConfig.Clone()
+		// Concord: merge extra RootCAs via tlsdial.Config so system and baked roots stay trusted.
+		if c.TLSConfig.VerifyConnection == nil && !c.TLSConfig.InsecureSkipVerify {
+			tlsConf = tlsdial.Config(c.HealthTracker, c.TLSConfig)
+		} else {
+			tlsConf = c.TLSConfig.Clone()
+		}
 	} else {
 		tlsConf = tlsdial.Config(c.HealthTracker, nil)
 	}

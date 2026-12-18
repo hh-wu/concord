@@ -55,7 +55,7 @@ pub(super) struct Admitted {
     arrivals: Vec<Arrival>,
 }
 
-fn addressed_here(dst: IpAddr, src: IpAddr, own: [Option<IpAddr>; 2]) -> bool {
+pub(super) fn addressed_here(dst: IpAddr, src: IpAddr, own: [Option<IpAddr>; 2]) -> bool {
     own.contains(&Some(dst)) && !own.contains(&Some(src))
 }
 

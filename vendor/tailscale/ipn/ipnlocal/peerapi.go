@@ -244,8 +244,10 @@ func (pln *peerAPIListener) ServeConn(src netip.AddrPort, c net.Conn) {
 		peerUser:   peerUser,
 	}
 	httpServer := &http.Server{
-		Handler:   h,
-		Protocols: new(http.Protocols),
+		Handler:           h,
+		Protocols:         new(http.Protocols),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 	httpServer.Protocols.SetHTTP1(true)
 	httpServer.Protocols.SetUnencryptedHTTP2(true) // over WireGuard; "unencrypted" means no TLS
@@ -760,6 +762,11 @@ var HookPeerAPIDNSResponse feature.Hooks[func(PeerAPIHandler, *http.Request, *Pe
 // quite the same as a [DNSNameFilter].
 func (h *peerAPIHandler) isPeerAPIDNSAllowed(r *http.Request) (sourceAllowed bool, nameAllowed func(string) bool) {
 	if !buildfeatures.HasDNS {
+		return false, nil
+	}
+	// Concord: when this build cannot advertise exit nodes or app connectors,
+	// do not expose host OS DNS forwarding over PeerAPI to tailnet peers.
+	if !buildfeatures.HasAdvertiseExitNode && !buildfeatures.HasAppConnectors {
 		return false, nil
 	}
 	if h.IsSelfUntagged() {

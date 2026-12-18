@@ -27,10 +27,20 @@ impl Via {
     }
 
     fn serve(&self, node: &NodeSlot, peer: NetStream) {
+        let Ok(permit) = self.peerapi_slots.clone().try_acquire_owned() else {
+            tracing::debug!(
+                remote = %peer.peer_addr(),
+                "peerapi stream limit reached; dropping incoming connection"
+            );
+            return;
+        };
         let (remote, local) = (peer.peer_addr(), peer.local_addr());
         let pipe = Arc::new(Pipe::new(false, STREAM_SLOTS, self.stop.child_token()));
         pipe.opened();
-        let pumping = |pipe: Arc<Pipe>| async move { pump_stream(&pipe, Box::new(peer)).await };
+        let pumping = |pipe: Arc<Pipe>| async move {
+            let _permit = permit;
+            pump_stream(&pipe, Box::new(peer)).await
+        };
         if let Some(conn) = self.register(pipe, pumping)
             && !matches!(
                 node.with(|node| node.serve_peerapi(conn, remote, local)),

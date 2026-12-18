@@ -233,6 +233,8 @@ func (e *viaEnd) Close() error {
 	e.closeOnce.Do(func() {
 		first = true
 		close(e.done)
+		e.rd.stop()
+		e.wd.stop()
 		ends.Delete(int64(e.id))
 	})
 	if !first {
@@ -292,6 +294,15 @@ func (d *pipeDeadline) set(t time.Time) {
 	}
 }
 
+func (d *pipeDeadline) stop() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.timer != nil {
+		d.timer.Stop()
+		d.timer = nil
+	}
+}
+
 func (d *pipeDeadline) wait() chan struct{} {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -335,6 +346,9 @@ func (c *viaPacketConn) ReadFromUDPAddrPort(p []byte) (int, netip.AddrPort, erro
 	n, l, err := c.read(p, from[:])
 	if err != nil {
 		return 0, netip.AddrPort{}, err
+	}
+	if l < 0 || l > len(from) {
+		return 0, netip.AddrPort{}, io.ErrShortBuffer
 	}
 	addr, err := netip.ParseAddrPort(string(from[:l]))
 	return n, addr, err

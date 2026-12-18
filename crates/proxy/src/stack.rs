@@ -165,7 +165,9 @@ impl Inner {
                     view.l4,
                     &mut out,
                     |remote, local| {
-                        if listeners.contains_key(&local.port()) {
+                        if listeners.contains_key(&local.port())
+                            && inbound::addressed_here(local.ip(), remote.ip(), own)
+                        {
                             Admit::Accept(u32::from(local.port()))
                         } else {
                             let admitted = inbound.syn(local, remote.ip(), own);

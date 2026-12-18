@@ -19,7 +19,8 @@ use crate::error::Failure;
 use crate::faults::{Service, ServiceFault};
 use crate::tun::redirect::{self, RouteSets};
 use crate::tun::{
-    Hooks, KeepOffDevice, announce, congestion_of, host_has_ipv6, options_of, start_runner,
+    Hooks, KeepOffDevice, announce, congestion_of, host_has_ipv6, options_of,
+    preserve_tailscale_ipv6, start_runner,
 };
 #[cfg(unix)]
 use crate::tun::{InheritedTun, TunStartError, vpn_options};
@@ -31,6 +32,7 @@ pub(super) struct DesiredTun {
     inet4: Option<Prefix>,
     ipv6: bool,
     redirect: Result<Option<Redirect>, Refusal>,
+    preserve_tailscale_ipv6: bool,
 }
 
 impl DesiredTun {
@@ -39,6 +41,7 @@ impl DesiredTun {
         inet4: Option<Prefix>,
         ipv6: bool,
         redirect: Result<Option<Redirect>, Refusal>,
+        preserve_tailscale_ipv6: bool,
     ) -> Self {
         let mut config = tun.clone();
         config.auto_redirect = matches!(redirect, Ok(Some(_)));
@@ -54,6 +57,7 @@ impl DesiredTun {
             inet4,
             ipv6,
             redirect,
+            preserve_tailscale_ipv6,
         }
     }
 }
@@ -162,7 +166,13 @@ impl Engine {
     pub(super) async fn reconcile_tun(&self, applied: &Applied) {
         let ipv6 = applied.general.ipv6 && host_has_ipv6(&concord_platform::interface_addrs());
         let redirect = redirect::resolved(&applied.tun, applied.general.routing_mark);
-        let desired = DesiredTun::of(&applied.tun, applied.tun_inet4, ipv6, redirect);
+        let desired = DesiredTun::of(
+            &applied.tun,
+            applied.tun_inet4,
+            ipv6,
+            redirect,
+            applied.mesh.is_some(),
+        );
         let mut slot = self.tun.lock().await;
         let same = lock(&self.tun_config).as_ref() == Some(&desired);
         if same && slot.running() {
@@ -174,10 +184,13 @@ impl Engine {
         if asked && desired.redirect == Ok(None) {
             tracing::warn!("{}", concord_tun::REDIRECT_OFF);
         }
-        let options = TunOptions {
+        let mut options = TunOptions {
             auto_redirect: desired.redirect.clone().unwrap_or_default(),
             ..options_of(&desired.config, desired.inet4, desired.ipv6)
         };
+        if desired.preserve_tailscale_ipv6 {
+            options.route_exclude_address = preserve_tailscale_ipv6(options.route_exclude_address);
+        }
         let providers = self.shared.rule_providers.load();
         let sets = RouteSets::of(&desired.config, providers.as_deref());
         drop(providers);

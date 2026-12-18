@@ -95,10 +95,10 @@ fn cvt(rc: libc::c_int) -> io::Result<()> {
     }
 }
 
-fn mkdirat(dir: BorrowedFd<'_>, name: &OsStr) -> io::Result<()> {
+fn mkdirat(dir: BorrowedFd<'_>, name: &OsStr, mode: libc::mode_t) -> io::Result<()> {
     let name = name_of(name)?;
     // SAFETY: `dir` is open and `name` is NUL-terminated.
-    cvt(unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o755) })
+    cvt(unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), mode) })
 }
 
 fn unlinkat_flags(dir: BorrowedFd<'_>, name: &OsStr, flags: libc::c_int) -> io::Result<()> {
@@ -124,6 +124,15 @@ pub fn open_dir(
     names: &[OsString],
     create: Option<Owner>,
 ) -> io::Result<OwnedFd> {
+    open_dir_mode(base, names, create, 0o755)
+}
+
+pub fn open_dir_mode(
+    base: BorrowedFd<'_>,
+    names: &[OsString],
+    create: Option<Owner>,
+    mode: libc::mode_t,
+) -> io::Result<OwnedFd> {
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
     // A duplicate would share the held descriptor's listing position.
     let mut dir = openat(base, OsStr::new("."), flags, 0)?;
@@ -131,7 +140,7 @@ pub fn open_dir(
         dir = match openat(dir.as_fd(), name, flags, 0) {
             Ok(next) => next,
             Err(err) if err.kind() == io::ErrorKind::NotFound && create.is_some() => {
-                let made = match mkdirat(dir.as_fd(), name) {
+                let made = match mkdirat(dir.as_fd(), name, mode) {
                     Ok(()) => true,
                     Err(err) if err.kind() == io::ErrorKind::AlreadyExists => false,
                     Err(err) => return Err(err),

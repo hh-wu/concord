@@ -88,7 +88,7 @@ pub(super) fn tailscale_spec(
     let (Some(ts), Some(staged)) = (profile.mesh.tailscale.as_ref(), staged) else {
         return Ok(None);
     };
-    home.create_dir_all(staged.token.state_dir())
+    home.create_private_dir_all(staged.token.state_dir())
         .map_err(|err| {
             ApplyError::Config(ConfigError::new(format!("mesh.tailscale.state-dir: {err}")))
         })?;

@@ -38,6 +38,9 @@ const TAILNET_PACKET_SLOTS: usize = 4;
 /// Buffers each way for a stream (control, DERP), which waits on its reader: Go reads a stream
 /// one call at a time, so a second buffer would only queue ahead of it.
 const STREAM_SLOTS: usize = 1;
+/// Bounds concurrent PeerAPI streams so a hostile tailnet peer cannot exhaust the stack's
+/// shared connection budget or task pool.
+const MAX_PEERAPI_STREAMS: usize = 32;
 /// mihomo's TCP dial timeout, for a dial whose context sets none.
 const OPEN_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -58,6 +61,7 @@ pub(crate) struct Via {
     tunnel: Mutex<Weak<Tunnel>>,
     tasks: Tasks,
     pipes: Mutex<ViaPipes>,
+    peerapi_slots: Arc<tokio::sync::Semaphore>,
     stop: CancellationToken,
 }
 
@@ -93,6 +97,7 @@ impl Via {
                 sealed: false,
                 map: HashMap::new(),
             }),
+            peerapi_slots: Arc::new(tokio::sync::Semaphore::new(MAX_PEERAPI_STREAMS)),
         }
     }
 

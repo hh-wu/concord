@@ -318,6 +318,9 @@ func (n *node) lookupFamily(host string, family int32) ([]netip.Addr, error) {
 	if got < 0 {
 		return nil, fmt.Errorf("concord could not resolve %s", host)
 	}
+	if int(got) > len(out) {
+		got = C.int32_t(len(out))
+	}
 	var addrs []netip.Addr
 	for _, line := range strings.Split(string(out[:got]), "\n") {
 		if addr, err := netip.ParseAddr(line); err == nil {
