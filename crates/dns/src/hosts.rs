@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -111,6 +112,14 @@ impl SystemHosts {
         });
     }
 
+    fn key(name: &str) -> Cow<'_, str> {
+        let name = name
+            .strip_suffix('.')
+            .filter(|bare| bare.contains('.') && !bare.ends_with('.'))
+            .unwrap_or(name);
+        ascii_lowercase(name)
+    }
+
     fn parse(text: &str) -> HashMap<String, Vec<IpAddr>> {
         let mut table: HashMap<String, Vec<IpAddr>> = HashMap::new();
         for line in text.lines() {
@@ -126,7 +135,7 @@ impl SystemHosts {
             };
             for name in fields {
                 table
-                    .entry(name.to_ascii_lowercase())
+                    .entry(Self::key(name).into_owned())
                     .or_default()
                     .push(unmap(ip));
             }
@@ -144,7 +153,7 @@ impl SystemHosts {
         }
         cache
             .as_ref()
-            .and_then(|loaded| loaded.table.get(ascii_lowercase(domain).as_ref()))
+            .and_then(|loaded| loaded.table.get(Self::key(domain).as_ref()))
             .cloned()
             .unwrap_or_default()
     }
@@ -442,6 +451,28 @@ mod tests {
         assert!(alias.rand_ip().is_none());
         let ips = HostValue::from_ips(vec!["::ffff:1.2.3.4".parse().unwrap()]).unwrap();
         assert_eq!(ips.rand_ip(), Some("1.2.3.4".parse().unwrap()));
+    }
+
+    #[test]
+    fn system_hosts_match_absolute_names_and_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("hosts");
+        std::fs::write(
+            &file,
+            "192.0.2.1 Main.Test. Alias.Test localhost\n192.0.2.2 main.test ALIAS.TEST. other.test\n",
+        )
+        .unwrap();
+        let system = SystemHosts::at(file);
+        let first = IpAddr::from([192, 0, 2, 1]);
+        let second = IpAddr::from([192, 0, 2, 2]);
+        for name in ["main.test", "MAIN.TEST.", "Alias.Test.", "alias.test"] {
+            assert_eq!(system.lookup(name), [first, second], "{name}");
+        }
+        assert_eq!(system.lookup("other.test."), [second]);
+        assert_eq!(system.lookup("localhost"), [first]);
+        for name in ["localhost.", "main.test..", "missing.test"] {
+            assert!(system.lookup(name).is_empty(), "{name}");
+        }
     }
 
     #[test]
