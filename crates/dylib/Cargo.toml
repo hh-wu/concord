@@ -12,9 +12,11 @@ repository.workspace = true
 doctest = false
 
 [dependencies]
-concord-platform = { workspace = true }
 libloading = { workspace = true }
 sha2 = { workspace = true }
+
+[target.'cfg(not(target_os = "linux"))'.dependencies]
+concord-platform = { workspace = true }
 
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
