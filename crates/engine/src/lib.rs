@@ -46,7 +46,7 @@ pub use error::Failure;
 pub use faults::{Service, ServiceFault};
 pub use oom::WatchdogConfig;
 pub use probe::{OutboundIpResult, ServiceItem};
-pub use route::RouteCounters;
+pub use route::{RouteCounters, RouteWatch};
 pub use tun::TunStartError;
 #[cfg(unix)]
 pub use tun::{InheritedTun, InheritedTunError};

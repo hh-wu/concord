@@ -12,6 +12,7 @@ use concord_proto::StreamPolicy;
 use concord_proto::types::{ConnectionDelta, CoreEvent, DnsEntry, LogEntry, LogLevel, RouteStamp};
 use futures_util::stream::Stream;
 
+use concord_engine::RouteWatch;
 use crate::convert;
 use crate::logging::{IgnoreLevel, LogGate};
 use crate::stream::{Delivery, PolicyQueue, QueueStream, policy_of};
@@ -98,6 +99,25 @@ pub struct Membership<S> {
 impl<S> Drop for Membership<S> {
     fn drop(&mut self) {
         self.topic.leave(&self.sub);
+    }
+}
+
+impl<T: Clone + Send + 'static> Topic<QueueSub<T>> {
+    fn enqueue(&self, event: impl FnOnce() -> T) -> Box<dyn FnOnce() + Send> {
+        // A subscriber may leave meanwhile, so this can hold the last reference to its queue and
+        // the waker in it: it is released with the notice, outside the caller's lock.
+        let subs = self.live();
+        let mut wakers = Vec::new();
+        if !subs.is_empty() {
+            let event = event();
+            for sub in &subs {
+                wakers.extend(sub.push_unwoken(event.clone()));
+            }
+        }
+        Box::new(move || {
+            wakers.into_iter().for_each(Waker::wake);
+            drop(subs);
+        })
     }
 }
 
@@ -331,7 +351,7 @@ pub struct EventBus {
     route: Arc<Topic<QueueSub<RouteStamp>>>,
     events: Arc<Topic<QueueSub<CoreEvent>>>,
     conn: Arc<Topic<ConnSub>>,
-    engine: Arc<OnceLock<Weak<EngineCore>>>,
+    route_watch: Arc<OnceLock<RouteWatch>>,
 }
 
 impl EventBus {
@@ -339,9 +359,9 @@ impl EventBus {
         let any = Arc::new(AtomicUsize::new(0));
         let conn_counters = Arc::new(AtomicUsize::new(0));
         let gate = LogGate::new();
-        let engine: Arc<OnceLock<Weak<EngineCore>>> = Arc::new(OnceLock::new());
+        let route_watch: Arc<OnceLock<RouteWatch>> = Arc::new(OnceLock::new());
         let log_gate = gate.clone();
-        let route_engine = engine.clone();
+        let watch = route_watch.clone();
         Arc::new(EventBus {
             log: Topic::new(
                 any.clone(),
@@ -351,8 +371,8 @@ impl EventBus {
             route: Topic::new(
                 any.clone(),
                 Some(Box::new(move |on| {
-                    if let Some(engine) = route_engine.get().and_then(Weak::upgrade) {
-                        engine.watch_route(on);
+                    if let Some(handle) = watch.get() {
+                        handle.set(on);
                     }
                 })),
             ),
@@ -361,7 +381,7 @@ impl EventBus {
             any,
             conn_counters,
             gate,
-            engine,
+            route_watch,
         })
     }
 
@@ -370,7 +390,7 @@ impl EventBus {
     }
 
     pub(crate) fn attach(&self, engine: &Arc<EngineCore>) {
-        let _ = self.engine.set(Arc::downgrade(engine));
+        let _ = self.route_watch.set(engine.route_watch_handle());
     }
 
     pub fn subscribers(&self) -> usize {
@@ -510,9 +530,8 @@ impl EventSink for EventBus {
                 }
             }
             EngineEvent::RouteChanged(view) => {
-                if self.route.active() {
-                    let stamp = convert::route_stamp(view);
-                    self.route.each(|sub| sub.push(stamp.clone()));
+                if let Some(notify) = self.enqueue_route(view) {
+                    notify();
                 }
             }
             EngineEvent::Delay(result) => self.publish_event(delay_event(result)),
@@ -542,24 +561,16 @@ impl EventSink for EventBus {
         let EngineEvent::Delay(result) = event else {
             return Box::new(move || self.publish(event));
         };
-        // A subscriber may leave meanwhile, so this can hold the last reference to its queue and
-        // the waker in it: it is released with the notice, outside the caller's lock.
-        let subs = if self.events.active() {
-            self.events.live()
-        } else {
-            Vec::new()
-        };
-        let mut wakers = Vec::new();
-        if !subs.is_empty() {
-            let event = delay_event(result);
-            for sub in &subs {
-                wakers.extend(sub.push_unwoken(event.clone()));
-            }
+        if !self.events.active() {
+            return Box::new(|| {});
         }
-        Box::new(move || {
-            wakers.into_iter().for_each(Waker::wake);
-            drop(subs);
-        })
+        self.events.enqueue(|| delay_event(result))
+    }
+
+    fn enqueue_route(&self, view: concord_common::RouteView) -> Option<Box<dyn FnOnce() + Send>> {
+        self.route
+            .active()
+            .then(|| self.route.enqueue(|| convert::route_stamp(view)))
     }
 
     fn closed(&self, record: &ConnRecord) {
@@ -792,6 +803,19 @@ mod tests {
         assert_eq!(dropped.load(Ordering::SeqCst), 0);
         notify();
         assert_eq!(dropped.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn route_notice_holds_a_departing_queue_even_without_a_waker() {
+        let bus = EventBus::new();
+        let stream = bus.watch_route();
+        let queue = Arc::downgrade(&bus.route.live()[0].queue);
+        let notify = bus.enqueue_route(Default::default()).unwrap();
+        drop(stream);
+        assert_eq!(bus.subscribers(), 0);
+        assert_eq!(queue.upgrade().unwrap().len(), 1);
+        notify();
+        assert!(queue.upgrade().is_none());
     }
 
     #[test]

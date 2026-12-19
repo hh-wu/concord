@@ -776,6 +776,10 @@ impl Engine {
         self.route.reset(self.is_running());
     }
 
+    pub fn route_watch_handle(&self) -> crate::RouteWatch {
+        self.route.watch_handle()
+    }
+
     pub fn watch_route(&self, watched: bool) -> RouteView {
         self.route.watch(watched)
     }

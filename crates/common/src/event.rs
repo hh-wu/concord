@@ -259,6 +259,13 @@ pub trait EventSink: Send + Sync {
     fn enabled(&self) -> bool;
     fn publish(&self, event: CoreEvent);
 
+    /// Synchronous sinks publish in stamp order. Queued sinks return the wakeup
+    /// to run after the route lock is released.
+    fn enqueue_route(&self, view: RouteView) -> Option<Box<dyn FnOnce() + Send>> {
+        self.publish(CoreEvent::RouteChanged(view));
+        None
+    }
+
     /// The first half of [`publish`](Self::publish), for a caller that fixes the event's place
     /// under a lock: queues it without waking or calling a receiver, and returns the rest,
     /// which the caller runs once the lock is released. A sink with no queue of its own
