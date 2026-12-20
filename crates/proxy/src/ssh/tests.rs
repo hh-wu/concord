@@ -703,12 +703,9 @@ fn host_key_algorithms_drop_unknown_and_rsa_while_others_remain() {
         .err()
         .is_some_and(|err| err.is_unsupported())
     );
-    let err = client(
-        22,
-        json!({"host-key-algorithms": ["no-such-algorithm"]}),
-    )
-    .err()
-    .unwrap();
+    let err = client(22, json!({"host-key-algorithms": ["no-such-algorithm"]}))
+        .err()
+        .unwrap();
     assert!(!err.is_unsupported(), "{err}");
 }
 

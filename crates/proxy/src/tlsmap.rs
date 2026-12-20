@@ -55,7 +55,9 @@ fn parse_fingerprint(node: &str) -> Result<Option<ClientFingerprint>, &str> {
         return Ok(None);
     }
     let node = deprecated_fingerprint(node).unwrap_or(node);
-    ClientFingerprint::from_str(node).map(Some).map_err(|_| node)
+    ClientFingerprint::from_str(node)
+        .map(Some)
+        .map_err(|_| node)
 }
 
 pub(crate) fn client_fingerprint(node: &str) -> Option<ClientFingerprint> {

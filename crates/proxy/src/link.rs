@@ -1819,9 +1819,8 @@ mod ws_reality_tests {
                 hs.resize(start + len, 0);
                 sock.read_exact(&mut hs[start..]).await.unwrap();
                 if hs.len() >= 4 {
-                    let msg_len = (usize::from(hs[1]) << 16)
-                        | (usize::from(hs[2]) << 8)
-                        | usize::from(hs[3]);
+                    let msg_len =
+                        (usize::from(hs[1]) << 16) | (usize::from(hs[2]) << 8) | usize::from(hs[3]);
                     need = 4 + msg_len;
                 }
             }

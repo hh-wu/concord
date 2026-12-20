@@ -12,10 +12,10 @@ use concord_proto::StreamPolicy;
 use concord_proto::types::{ConnectionDelta, CoreEvent, DnsEntry, LogEntry, LogLevel, RouteStamp};
 use futures_util::stream::Stream;
 
-use concord_engine::RouteWatch;
 use crate::convert;
 use crate::logging::{IgnoreLevel, LogGate};
 use crate::stream::{Delivery, PolicyQueue, QueueStream, policy_of};
+use concord_engine::RouteWatch;
 
 const LOG_CAPACITY: usize = 1024;
 const DNS_CAPACITY: usize = 1024;
