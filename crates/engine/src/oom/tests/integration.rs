@@ -557,15 +557,36 @@ async fn host_pressure_level_two_trims_pools_without_disrupting_live_hysteria2_q
         .unwrap();
     assert_eq!(&tcp_reply, b"quic-tcp-3");
 
-    // 7. Severe-release control check: `Engine::release_memory()` DOES reset outbound sessions,
-    //    tearing down the active QUIC stream and UDP association while allowing clean redial.
+    // 7. `release_memory()` trims pools without dropping live sessions; Critical enforcement resets outbounds.
+    seed_all_pools(&tun_pool);
+    packet_pool.seed_cached();
+    assert!(packet_pool.retained_bytes() > 0);
     client_fx.engine.release_memory();
+    assert_all_pools_drained(&tun_pool);
+    assert_eq!(packet_pool.retained_bytes(), 0);
+    tcp_stream.write_all(b"quic-tcp-r").await.unwrap();
+    tokio::time::timeout(PATIENCE, tcp_stream.read_exact(&mut tcp_reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&tcp_reply, b"quic-tcp-r");
+
+    let source = ControllableSource::new(false, sample(10 * MIB, None));
+    let (watchdog, tracker) = client_fx.watchdog(source.clone());
+    let closing = client_fx.engine.table.closing();
+    watchdog.apply(Some(limit(100 * MIB)));
+    *lock(&source.current) = sample(96 * MIB, None);
+    watchdog.notify_external_pressure();
+    tokio::time::timeout(PATIENCE, closing.cancelled())
+        .await
+        .unwrap();
+
     let closed_tcp = tokio::time::timeout(PATIENCE, tcp_stream.read_u8())
         .await
         .unwrap();
     assert!(
         closed_tcp.is_err(),
-        "release_memory() severe-release control must tear down active Hysteria2 QUIC stream"
+        "Watchdog Critical enforcement must tear down active Hysteria2 QUIC stream"
     );
     let mut rx_closed = PacketBuf::take();
     let closed_udp = tokio::time::timeout(
@@ -576,10 +597,12 @@ async fn host_pressure_level_two_trims_pools_without_disrupting_live_hysteria2_q
     .unwrap();
     assert!(
         closed_udp.is_err(),
-        "release_memory() severe-release control must tear down active Hysteria2 UDP association"
+        "Watchdog Critical enforcement must tear down active Hysteria2 UDP association"
     );
+    watchdog.stop();
+    finish_tasks(tracker).await;
 
-    // Clean recovery after severe release: redialing establishes a new working Hysteria2 session.
+    // Clean recovery after Critical enforcement: redialing establishes a new Hysteria2 session.
     let mut recovered = tokio::time::timeout(PATIENCE, outbound.connect(&dial, &tcp_dst))
         .await
         .unwrap()
