@@ -59,6 +59,13 @@ impl Engine {
         concord_platform::release_free_memory();
     }
 
+    pub fn reclaim_severe_memory(&self) {
+        if let Some(outbounds) = self.outbounds() {
+            outbounds.reset_sessions();
+        }
+        self.release_memory();
+    }
+
     pub fn set_pressure(&self, level: i32) {
         self.pressure.set_host_with_actions(level, || {
             release_shared_pools();

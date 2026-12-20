@@ -161,6 +161,24 @@ async fn manual_release_drains_pools_without_resetting_outbounds() {
 }
 
 #[tokio::test]
+async fn severe_reclaim_resets_outbounds_and_drains_pools_with_watchdog_disabled() {
+    let _guard = PROCESS_PRESSURE_LOCK.lock().await;
+    let fx = EngineFixture::new_async().await;
+    fx.setup_yaml("mixed-port: 0\n", CoreOptions::default())
+        .await;
+    assert!(!fx.engine.watchdog_config().is_some_and(|cfg| cfg.enabled));
+    let resets = fx.install_spy_outbounds();
+    let tun_pool = concord_tun::testing::registered_chunk_pool();
+    seed_all_pools(&tun_pool);
+
+    fx.engine.reclaim_severe_memory();
+
+    assert!(resets.load(Ordering::SeqCst) > 0);
+    assert_all_pools_drained(&tun_pool);
+    fx.engine.shutdown().await;
+}
+
+#[tokio::test]
 async fn watchdog_closes_connections_resets_outbounds_clears_dns_and_drains_pools() {
     let _guard = PROCESS_PRESSURE_LOCK.lock().await;
     let dns_queries = Arc::new(AtomicUsize::new(0));

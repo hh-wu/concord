@@ -42,6 +42,17 @@
       }
     },
     {
+      "name": "core.reclaimMemory",
+      "kind": "unary",
+      "exec": "concurrent",
+      "params": {
+        "$ref": "#/$defs/Empty"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    {
       "name": "core.stats",
       "kind": "unary",
       "exec": "concurrent",

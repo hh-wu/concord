@@ -125,6 +125,7 @@ macro_rules! with_methods {
             { kind: rpc, fun: core_hello, name: "core.hello", exec: Inline, params: $crate::types::HelloParams, result: $crate::types::HelloResult, event: (), policy: None, cap: None }
             { kind: unary, fun: core_init, name: "core.init", exec: Serial, params: $crate::types::CoreInitParams, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: unary, fun: core_release_memory, name: "core.releaseMemory", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::Empty, event: (), policy: None, cap: None }
+            { kind: unary, fun: core_reclaim_memory, name: "core.reclaimMemory", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: unary, fun: core_stats, name: "core.stats", exec: Concurrent, params: $crate::types::CoreStatsParams, result: $crate::types::CoreStats, event: (), policy: None, cap: None }
             { kind: unary, fun: core_capabilities, name: "core.capabilities", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::Capabilities, event: (), policy: None, cap: None }
             { kind: unary, fun: core_set_pressure, name: "core.setPressure", exec: Concurrent, params: $crate::types::SetPressureParams, result: $crate::types::Empty, event: (), policy: None, cap: None }

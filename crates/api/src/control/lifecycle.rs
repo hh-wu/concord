@@ -64,6 +64,11 @@ impl Control {
         Ok(Empty {})
     }
 
+    pub(super) async fn core_reclaim_memory(&self, _params: Empty) -> Result<Empty, ApiError> {
+        self.engine.reclaim_severe_memory();
+        Ok(Empty {})
+    }
+
     pub(super) async fn core_stats(&self, params: CoreStatsParams) -> Result<CoreStats, ApiError> {
         let stats = match params.view {
             None => None,

@@ -134,6 +134,10 @@ impl ControlService for Mock {
         panic!("boom")
     }
 
+    async fn core_reclaim_memory(&self, _params: Empty) -> Result<Empty, ApiError> {
+        Ok(Empty {})
+    }
+
     async fn debug_crash(&self, _params: Empty) -> Result<Empty, ApiError> {
         Ok(Empty {})
     }
