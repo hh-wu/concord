@@ -437,6 +437,7 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+    use crate::TunOptions;
 
     #[tokio::test]
     #[ignore = "needs root in a network namespace of its own; creates a TUN interface"]

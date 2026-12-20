@@ -1496,7 +1496,7 @@ async fn direct_refuses_a_loop_back_into_the_core() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_fake_ip_flow_is_routed_by_the_name_behind_it() {
     let echo = tcp_echo().await;
-    let (upstream, seen) = upstream_socks().await;
+    let (upstream, seen) = upstream_socks_to(Some(echo.port())).await;
     let port = port_to_bind_later();
     let rig = Rig::new();
     let config = format!(
@@ -1522,7 +1522,13 @@ async fn a_fake_ip_flow_is_routed_by_the_name_behind_it() {
 
     let target = SocketAddr::from((fake, echo.port()));
     let mut stream = socks_connect(rig.mixed, target).await.unwrap();
-    let _ = stream.write_all(b"x").await;
+    stream.write_all(b"x").await.unwrap();
+    let mut reply = [0; 1];
+    timeout(PATIENCE, stream.read_exact(&mut reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&reply, b"x");
     assert!(
         eventually(|| !lock(&seen).is_empty()).await,
         "the flow never reached the node"
