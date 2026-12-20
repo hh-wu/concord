@@ -122,7 +122,11 @@ pub fn release(
     ];
     for kind in ["CFLAGS", "CXXFLAGS"] {
         let name = format!("{kind}_{triple}");
-        let mut flags: Vec<String> = env(&name).into_iter().collect();
+        let mut flags: Vec<String> = baseline(request.target)
+            .map(str::to_string)
+            .into_iter()
+            .collect();
+        flags.extend(env(&name));
         if !request.target.ends_with("-msvc") {
             flags.extend(
                 prefixes
@@ -135,6 +139,16 @@ pub fn release(
         changes.push((name, flags.join(" ").into()));
     }
     Ok(changes)
+}
+
+/// rustc compiles these targets for baseline x86-64, while a C compiler given no `-march` takes
+/// its distribution's default, which can be x86-64-v3. A host that sets the instruction set in
+/// its own C flags answers for the result.
+fn baseline(target: &str) -> Option<&'static str> {
+    let mut parts = target.split('-');
+    let x86_64 = parts.next() == Some("x86_64");
+    let _vendor = parts.next();
+    (x86_64 && parts.next() == Some("linux")).then_some("-march=x86-64")
 }
 
 /// `CARGO_HOME`, or `.cargo` in the home directory cargo itself reads: `USERPROFILE` on
@@ -494,6 +508,35 @@ mod tests {
                 assert_eq!(resolved(target, host), None, "{target}");
             }
             assert_eq!(resolved(target, Some("14.0")).as_deref(), Some("14.0"));
+        }
+    }
+
+    #[test]
+    fn c_code_for_linux_x86_64_is_compiled_for_the_baseline() {
+        for target in [
+            "x86_64-unknown-linux-gnu",
+            "x86_64-unknown-linux-musl",
+            "x86_64-oe-linux-gnu",
+        ] {
+            let triple = target.replace('-', "_");
+            let found = changes(target, "/w", &[]);
+            for kind in ["CFLAGS", "CXXFLAGS"] {
+                let flags = value(&found, &format!("{kind}_{triple}")).unwrap();
+                assert!(flags.starts_with("-march=x86-64 "), "{target}: {flags}");
+            }
+        }
+        for target in [
+            "aarch64-unknown-linux-gnu",
+            "x86_64-linux-android",
+            "x86_64-apple-darwin",
+            "x86_64-pc-windows-msvc",
+        ] {
+            let found = changes(target, "/w", &[]);
+            for kind in ["CFLAGS", "CXXFLAGS"] {
+                let name = format!("{kind}_{}", target.replace('-', "_"));
+                let flags = value(&found, &name).unwrap();
+                assert!(!flags.contains("-march"), "{target}: {flags}");
+            }
         }
     }
 

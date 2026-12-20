@@ -428,6 +428,37 @@ fn an_unset_variable_stays_unset() {
 }
 
 #[test]
+fn cgo_compiles_for_the_baseline_on_linux_amd64() {
+    let flags = |os, arch| {
+        let environment = build_plan::go_environment(
+            |_| None,
+            &[],
+            &target(os, arch),
+            &Compiler {
+                program: PathBuf::from("/bin/cc"),
+                command: "cc".to_string(),
+                link_flags: None,
+            },
+            Path::new("/work"),
+        );
+        let found = environment.into_iter().find(|(key, _)| key == "CGO_CFLAGS");
+        found.map(|(_, value)| value.into_string().unwrap())
+    };
+    assert_eq!(
+        flags("linux", "x86_64").as_deref(),
+        Some("-march=x86-64 -O2 -g")
+    );
+    for (os, arch) in [
+        ("linux", "aarch64"),
+        ("android", "x86_64"),
+        ("macos", "x86_64"),
+        ("windows", "x86_64"),
+    ] {
+        assert_eq!(flags(os, arch), None, "{os} {arch}");
+    }
+}
+
+#[test]
 fn the_library_is_named_as_the_loader_looks_for_it() {
     assert_eq!(
         build_plan::library_name(std::env::consts::OS),
