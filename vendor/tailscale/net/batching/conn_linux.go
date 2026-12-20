@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/netip"
 	"runtime"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -20,43 +19,28 @@ import (
 
 	"github.com/sagernet/tailscale/control/controlknobs"
 	"github.com/sagernet/tailscale/envknob"
-	"github.com/sagernet/tailscale/hostinfo"
+	"github.com/sagernet/tailscale/feature/buildfeatures"
 	"github.com/sagernet/tailscale/net/neterror"
 	"github.com/sagernet/tailscale/net/packet"
 	"github.com/sagernet/tailscale/types/nettype"
 	"github.com/sagernet/tailscale/util/clientmetric"
-	"golang.org/x/net/ipv4"
-	"golang.org/x/net/ipv6"
 	"golang.org/x/sys/unix"
 )
-
-// xnetBatchReaderWriter defines the batching i/o methods of
-// golang.org/x/net/ipv4.PacketConn (and ipv6.PacketConn).
-// TODO(jwhited): This should eventually be replaced with the standard library
-// implementation of https://github.com/golang/go/issues/45886
-type xnetBatchReaderWriter interface {
-	xnetBatchReader
-	xnetBatchWriter
-}
-
-type xnetBatchReader interface {
-	ReadBatch([]ipv6.Message, int) (int, error)
-}
-
-type xnetBatchWriter interface {
-	WriteBatch([]ipv6.Message, int) (int, error)
-}
 
 // [linuxBatchingConn] implements [Conn].
 var _ Conn = (*linuxBatchingConn)(nil)
 
-// linuxBatchingConn is a UDP socket that provides batched i/o. It implements
-// [Conn].
+// linuxBatchingConn is a UDP socket that provides batched i/o using direct
+// SYS_RECVMMSG / SYS_SENDMMSG syscalls via [syscall.RawConn] on Linux and
+// Android (with automatic one-way fallback to recvmsg/sendmsg on ENOSYS/EPERM).
+// It implements [Conn].
 type linuxBatchingConn struct {
 	pc                 *net.UDPConn
-	xpc                xnetBatchReaderWriter
+	rc                 syscall.RawConn
+	isV6               bool
 	rxOffload          bool        // supports UDP GRO or similar
 	txOffload          atomic.Bool // supports UDP GSO or similar
+	mmsgDisabled       atomic.Bool // set on ENOSYS or seccomp EPERM from recvmmsg/sendmmsg
 	msgsPool           sync.Pool
 	rxqOverflowsMetric *clientmetric.Metric
 	// neverGSOEqualTail, when non-nil and true, enables a sentinel-tail
@@ -72,6 +56,8 @@ type linuxBatchingConn struct {
 	// unidiomatic to push this responsibility onto callers.
 	readOpMu     sync.Mutex
 	rxqOverflows uint32 // kernel pumps a cumulative counter, which we track to push a clientmetric delta value
+
+	testHooks *mmsgTestHooks // non-nil only in unit tests
 }
 
 func (c *linuxBatchingConn) ReadFromUDPAddrPort(p []byte) (n int, addr netip.AddrPort, err error) {
@@ -118,34 +104,40 @@ const (
 // drops the packet as it's less than [device.MinMessageSize].
 var neverGSOEqualTailSentinelPayload = []byte{0x07}
 
-// coalesceMessages iterates 'buffs', setting and coalescing them in 'msgs'
-// where possible while maintaining datagram order.
+// coalesceMessages iterates 'buffs', setting and coalescing them into
+// batch.hs / batch.iovs where possible while maintaining datagram order.
 //
-// It aggregates message components as a list of buffers without copying,
-// and expects to be used only on Linux with scatter-gather writes via sendmmsg(2).
+// It aggregates message components as scatter-gather iovecs without copying,
+// and writes the ending buffs index for each message into batch.msgEndBuff.
 //
-// All msgs[i].Buffers len must be one. Will panic if there is not enough msgs
-// to coalesce all buffs.
-//
-// All msgs have their Addr field set to addr.
-//
-// All msgs[i].Buffers[0] are preceded by a Geneve header (geneve) if geneve.VNI.IsSet().
+// All buffs are preceded by a Geneve header (geneve) if geneve.VNI.IsSet().
 //
 // neverGSOEqualTail, when true, enables the sentinel-tail workaround. It is
 // loaded by the caller and passed in so a single coalesceMessages call sees a
 // consistent value even if the underlying control knob flips concurrently.
 //
 // TODO(illotum) explore MSG_ZEROCOPY for large writes (>10KB).
-func (c *linuxBatchingConn) coalesceMessages(addr *net.UDPAddr, geneve packet.GeneveHeader, buffs [][]byte, msgs []ipv6.Message, offset int, neverGSOEqualTail bool) int {
+func (c *linuxBatchingConn) coalesceMessages(
+	batch *msgsBatch,
+	addrPtr *byte,
+	addrLen uint32,
+	isIPv6Wire bool,
+	geneve packet.GeneveHeader,
+	buffs [][]byte,
+	offset int,
+	neverGSOEqualTail bool,
+) (numMsgs, numIovs int) {
 	var (
-		base                     = -1 // index of msg we are currently coalescing into
-		gsoSize                  int  // segmentation size of msgs[base]
-		dgramCnt                 int  // number of dgrams coalesced into msgs[base]
+		base                     = -1 // index of batch.hs we are currently coalescing into
+		gsoSize                  int  // segmentation size of batch.hs[base]
+		dgramCnt                 int  // number of dgrams coalesced into batch.hs[base]
+		iovIdx                   int  // next free index in batch.iovs
+		iovCount                 int  // iovecs in batch.hs[base] (includes sentinel if appended)
 		endBatchDueToSmallerTail bool // tracking flag to start a new batch on next iteration of buffs
-		coalescedLen             int  // bytes coalesced into msgs[base]
+		coalescedLen             int  // bytes coalesced into batch.hs[base]
 	)
 	maxPayloadLen := maxIPv4PayloadLen
-	if addr.IP.To4() == nil {
+	if isIPv6Wire {
 		maxPayloadLen = maxIPv6PayloadLen
 	}
 	maxDatagramsPerGSOBatch := udpSegmentMaxDatagrams
@@ -156,27 +148,41 @@ func (c *linuxBatchingConn) coalesceMessages(addr *net.UDPAddr, geneve packet.Ge
 		maxPayloadLen -= len(neverGSOEqualTailSentinelPayload)
 	}
 	vniIsSet := geneve.VNI.IsSet()
+	mutableOffset := offset
+	if vniIsSet {
+		mutableOffset -= packet.GeneveFixedHeaderLength
+	}
 
-	maybeAppendSentinelTail := func() {
-		if !neverGSOEqualTail || endBatchDueToSmallerTail {
-			// If neverGSOEqualTail is unset we should never append a sentinel
-			// payload as we are running on an unaffected kernel. Or, if we
-			// already have a smaller-than-GSO sized tail, there is no need, since
-			// the kernel bug we are avoiding only triggers when all fragments
-			// are equal in length.
+	finalizeCurrent := func() {
+		if base < 0 {
 			return
 		}
-		msgs[base].Buffers = append(msgs[base].Buffers, neverGSOEqualTailSentinelPayload)
+		if dgramCnt > 1 {
+			if neverGSOEqualTail && !endBatchDueToSmallerTail {
+				// Append a 1-byte sentinel tail to avoid kernel UDP GSO bugs
+				// that trigger when all segments are equal in length.
+				batch.iovs[iovIdx].Base = &neverGSOEqualTailSentinelPayload[0]
+				batch.iovs[iovIdx].SetLen(len(neverGSOEqualTailSentinelPayload))
+				iovIdx++
+				iovCount++
+			}
+			oob := batch.oobSlot(base)
+			setGSOSizeInControl(&oob, uint16(gsoSize))
+			if len(oob) > 0 {
+				batch.hs[base].Hdr.Control = &oob[0]
+				batch.hs[base].Hdr.SetControllen(len(oob))
+			}
+		}
+		batch.hs[base].Hdr.SetIovlen(iovCount)
 	}
 
 	for i, buff := range buffs {
+		buff = buff[mutableOffset:]
 		if vniIsSet {
 			geneve.Encode(buff)
-		} else {
-			buff = buff[offset:]
 		}
+		msgLen := len(buff)
 		if i > 0 {
-			msgLen := len(buff)
 			// okToCoalesceWithSentinel ensures we never coalesce if a sentinel
 			// 1-byte payload might be required, but gsoSize (or more specifically
 			// UDP payload length) is also 1. The whole point of appending a sentinel
@@ -190,70 +196,73 @@ func (c *linuxBatchingConn) coalesceMessages(addr *net.UDPAddr, geneve packet.Ge
 			// It's also overly conservative as it checks for msgLen == 1, but a
 			// msgLen of 1 on the tail where gsoSize is greater would also be fine.
 			okToCoalesceWithSentinel := !neverGSOEqualTail || msgLen > len(neverGSOEqualTailSentinelPayload)
-			if msgLen+coalescedLen <= maxPayloadLen &&
+			if msgLen > 0 &&
+				gsoSize > 0 &&
+				msgLen+coalescedLen <= maxPayloadLen &&
 				msgLen <= gsoSize &&
 				dgramCnt < maxDatagramsPerGSOBatch &&
 				!endBatchDueToSmallerTail &&
 				okToCoalesceWithSentinel {
-				// msgs[base].Buffers[0] is set to buff[i] when a new base is set.
-				// This appends a struct iovec element in the underlying struct msghdr (scatter-gather).
-				msgs[base].Buffers = append(msgs[base].Buffers, buff)
+				// Append another struct iovec element to the current scatter-gather msghdr.
+				batch.iovs[iovIdx].Base = &buff[0]
+				batch.iovs[iovIdx].SetLen(msgLen)
+				iovIdx++
+				iovCount++
 				dgramCnt++
 				coalescedLen += msgLen
+				batch.msgEndBuff[base] = i + 1
 				if msgLen < gsoSize {
 					// A smaller than gsoSize packet on the tail is legal, but
 					// it must end the batch.
 					endBatchDueToSmallerTail = true
 				}
-				if i == len(buffs)-1 {
-					maybeAppendSentinelTail()
-					setGSOSizeInControl(&msgs[base].OOB, uint16(gsoSize))
-				}
 				continue
 			}
 		}
-		if dgramCnt > 1 {
-			maybeAppendSentinelTail()
-			setGSOSizeInControl(&msgs[base].OOB, uint16(gsoSize))
-		}
+		finalizeCurrent()
 		// Reset prior to incrementing base since we are preparing to start a
 		// new potential batch.
 		endBatchDueToSmallerTail = false
 		base++
-		gsoSize = len(buff)
-		msgs[base].OOB = msgs[base].OOB[:0]
-		msgs[base].Buffers[0] = buff
-		msgs[base].Addr = addr
+		gsoSize = msgLen
+		iovStart := iovIdx
+		if msgLen > 0 {
+			batch.iovs[iovIdx].Base = &buff[0]
+		} else {
+			batch.iovs[iovIdx].Base = nil
+		}
+		batch.iovs[iovIdx].SetLen(msgLen)
+		iovIdx++
+		iovCount = 1
 		dgramCnt = 1
-		coalescedLen = len(buff)
+		coalescedLen = msgLen
+		batch.hs[base] = unix.Mmsghdr{
+			Hdr: unix.Msghdr{
+				Name:    addrPtr,
+				Namelen: addrLen,
+				Iov:     &batch.iovs[iovStart],
+			},
+		}
+		batch.msgEndBuff[base] = i + 1
 	}
-	return base + 1
-}
-
-// msgsBatch contains recyclable (via [linuxBatchingConn.msgsPool] elements
-// used across [linuxBatchingConn.ReadBatch] & [linuxBatchingConn.WriteBatchTo].
-type msgsBatch struct {
-	msgs                []ipv6.Message
-	writeBatchToUDPAddr *net.UDPAddr
+	finalizeCurrent()
+	return base + 1, iovIdx
 }
 
 func (c *linuxBatchingConn) getMsgsBatch() *msgsBatch {
-	batch := c.msgsPool.Get().(*msgsBatch)
-	return batch
+	return c.msgsPool.Get().(*msgsBatch)
 }
 
-// putMsgsBatch resets each message in batch.msgs[:usedMsgs] for reuse, then
-// returns batch to its [sync.Pool].
-func (c *linuxBatchingConn) putMsgsBatch(batch *msgsBatch, usedMsgs int) {
+// putMsgsBatch clears references to caller packet buffers in batch.hs[:usedMsgs]
+// and batch.iovs[:usedIovs], then returns batch to its [sync.Pool].
+func (c *linuxBatchingConn) putMsgsBatch(batch *msgsBatch, usedMsgs, usedIovs int) {
 	// Clear references to previously used packet buffers, otherwise they
 	// may never be GC'd.
-	for i := range batch.msgs[:usedMsgs] {
-		clear(batch.msgs[i].Buffers)
-		// Non-coalesced write paths access only batch.msgs[i].Buffers[0],
-		// but we append more during [linuxBatchingConn.coalesceMessages].
-		// Leave index zero accessible:
-		batch.msgs[i] = ipv6.Message{Buffers: batch.msgs[i].Buffers[:1], OOB: batch.msgs[i].OOB[:0]}
-	}
+	clear(batch.hs[:usedMsgs])
+	clear(batch.iovs[:usedIovs])
+	batch.hsSlice = nil
+	batch.operr = nil
+	batch.n = 0
 	c.msgsPool.Put(batch)
 }
 
@@ -279,58 +288,117 @@ func (c *linuxBatchingConn) putMsgsBatch(batch *msgsBatch, usedMsgs int) {
 const appendSentinelTailBatchSizeThreshold = 8
 
 func (c *linuxBatchingConn) WriteBatchTo(buffs [][]byte, addr netip.AddrPort, geneve packet.GeneveHeader, offset int) error {
-	batch := c.getMsgsBatch()
-	usedMsgs := len(buffs)
-	defer c.putMsgsBatch(batch, usedMsgs)
-	if addr.Addr().Is6() {
-		as16 := addr.Addr().As16()
-		copy(batch.writeBatchToUDPAddr.IP, as16[:])
-		batch.writeBatchToUDPAddr.IP = batch.writeBatchToUDPAddr.IP[:16]
-	} else {
-		as4 := addr.Addr().As4()
-		copy(batch.writeBatchToUDPAddr.IP, as4[:])
-		batch.writeBatchToUDPAddr.IP = batch.writeBatchToUDPAddr.IP[:4]
+	if len(buffs) == 0 {
+		return nil
 	}
-	batch.writeBatchToUDPAddr.Port = int(addr.Port())
-	batch.writeBatchToUDPAddr.Zone = addr.Addr().Zone()
+	batch := c.getMsgsBatch()
+	batch.ensureCapacity(len(buffs))
+	var (
+		maxUsedMsgs int
+		maxUsedIovs int
+	)
+	defer func() {
+		c.putMsgsBatch(batch, maxUsedMsgs, maxUsedIovs)
+	}()
+
+	addrLen, isIPv6Wire, err := encodeSockaddr(&batch.txAddr, addr, c.isV6)
+	if err != nil {
+		return &neterror.PartialWriteError{Sent: 0, Err: err}
+	}
+	addrPtr := (*byte)(unsafe.Pointer(&batch.txAddr))
+
 	// Load the control knob once per write so a single call sees a consistent
 	// value even if the knob flips concurrently.
 	neverGSOEqualTail := c.neverGSOEqualTail != nil && c.neverGSOEqualTail.Load()
 	var (
-		n       int
-		retried bool
+		origSent          int
+		activeBuffs       = buffs
+		tryCoalesce       = true
+		retriedDisableGSO bool
 	)
 retry:
-	if c.txOffload.Load() && (!neverGSOEqualTail || len(buffs) >= appendSentinelTailBatchSizeThreshold) {
-		n = c.coalesceMessages(batch.writeBatchToUDPAddr, geneve, buffs, batch.msgs, offset, neverGSOEqualTail)
+	var (
+		numMsgs int
+		numIovs int
+	)
+	if tryCoalesce && c.txOffload.Load() && (!neverGSOEqualTail || len(activeBuffs) >= appendSentinelTailBatchSizeThreshold) {
+		numMsgs, numIovs = c.coalesceMessages(batch, addrPtr, addrLen, isIPv6Wire, geneve, activeBuffs, offset, neverGSOEqualTail)
 	} else {
 		mutableOffset := offset // don't mutate offset across retries
 		vniIsSet := geneve.VNI.IsSet()
 		if vniIsSet {
 			mutableOffset -= packet.GeneveFixedHeaderLength
 		}
-		for i := range buffs {
+		for i := range activeBuffs {
+			b := activeBuffs[i][mutableOffset:]
 			if vniIsSet {
-				geneve.Encode(buffs[i])
+				geneve.Encode(b)
 			}
-			batch.msgs[i].Buffers[0] = buffs[i][mutableOffset:]
-			// Buffers length may be > 1 (scatter-gather) if we passed through
-			// coalesceMessages during a first pass, and landed here as part of
-			// goto retry.
-			batch.msgs[i].Buffers = batch.msgs[i].Buffers[:1]
-			batch.msgs[i].Addr = batch.writeBatchToUDPAddr
-			batch.msgs[i].OOB = batch.msgs[i].OOB[:0]
+			if len(b) > 0 {
+				batch.iovs[i].Base = &b[0]
+			} else {
+				batch.iovs[i].Base = nil
+			}
+			batch.iovs[i].SetLen(len(b))
+			batch.hs[i] = unix.Mmsghdr{
+				Hdr: unix.Msghdr{
+					Name:    addrPtr,
+					Namelen: addrLen,
+					Iov:     &batch.iovs[i],
+				},
+			}
+			batch.hs[i].Hdr.SetIovlen(1)
+			batch.msgEndBuff[i] = i + 1
 		}
-		n = len(buffs)
+		numMsgs = len(activeBuffs)
+		numIovs = len(activeBuffs)
+	}
+	if numMsgs > maxUsedMsgs {
+		maxUsedMsgs = numMsgs
+	}
+	if numIovs > maxUsedIovs {
+		maxUsedIovs = numIovs
 	}
 
-	err := c.writeBatch(batch.msgs[:n])
-	if err != nil && c.txOffload.Load() && neterror.ShouldDisableUDPGSO(err) {
-		c.txOffload.Store(false)
-		retried = true
-		goto retry
+	sentMsgs, err := c.writeBatch(batch, numMsgs)
+	runtime.KeepAlive(buffs)
+	// Concord: preserve exact original-datagram progress across partial writes,
+	// mixed GSO/plain batches, transient EMSGSIZE fallback, and concurrent
+	// txOffload disable races.
+	if sentMsgs > 0 {
+		if sentMsgs > numMsgs {
+			sentMsgs = numMsgs
+		}
+		origSent += batch.msgEndBuff[sentMsgs-1]
+		activeBuffs = buffs[origSent:]
 	}
-	if retried {
+	// Classify send failures using the first unsent message's actual control
+	// data rather than batch-wide GSO presence: a plain-message error in a
+	// mixed batch must never disable txOffload or trigger an uncoalesced retry.
+	if err != nil && sentMsgs >= 0 && sentMsgs < numMsgs && batch.hs[sentMsgs].Hdr.Controllen > 0 {
+		if neterror.ShouldDisableUDPGSO(err) {
+			wasEnabled := c.txOffload.Swap(false)
+			retriedDisableGSO = wasEnabled
+			tryCoalesce = false
+			if len(activeBuffs) > 0 {
+				goto retry
+			}
+			err = nil
+		} else if errors.Is(err, unix.EMSGSIZE) {
+			// Transient EMSGSIZE on a coalesced GSO write (e.g., temporary PMTU
+			// change): retry the unsent suffix uncoalesced for this batch
+			// without permanently disabling UDP GSO.
+			tryCoalesce = false
+			if len(activeBuffs) > 0 {
+				goto retry
+			}
+			err = nil
+		}
+	}
+	if err != nil && sentMsgs >= 0 {
+		err = &neterror.PartialWriteError{Sent: origSent, Err: err}
+	}
+	if retriedDisableGSO {
 		return neterror.ErrUDPGSODisabled{OnLaddr: c.pc.LocalAddr().String(), RetryErr: err}
 	}
 	return err
@@ -338,21 +406,6 @@ retry:
 
 func (c *linuxBatchingConn) SyscallConn() (syscall.RawConn, error) {
 	return c.pc.SyscallConn()
-}
-
-func (c *linuxBatchingConn) writeBatch(msgs []ipv6.Message) error {
-	var head int
-	for {
-		n, err := c.xpc.WriteBatch(msgs[head:], 0)
-		if err != nil || n == len(msgs[head:]) {
-			// Returning the number of packets written would require
-			// unraveling individual msg len and gso size during a coalesced
-			// write. The top of the call stack disregards partial success,
-			// so keep this simple for now.
-			return err
-		}
-		head += n
-	}
 }
 
 // getDataFromControl returns the data portion of the first control msg with
@@ -397,16 +450,21 @@ func getRXQOverflowsFromControl(control []byte) (uint32, error) {
 }
 
 // handleRXQOverflowCounter handles any rx queue overflow counter contained in
-// the tail of msgs.
-func (c *linuxBatchingConn) handleRXQOverflowCounter(msgs []ipv6.Message, rxErr error) {
-	if len(msgs) == 0 || rxErr != nil || c.rxqOverflowsMetric == nil {
+// the tail of batch.hs[:numRead].
+func (c *linuxBatchingConn) handleRXQOverflowCounter(batch *msgsBatch, numRead int) {
+	if !buildfeatures.HasClientMetrics || numRead == 0 || c.rxqOverflowsMetric == nil {
 		return
 	}
-	tailMsg := msgs[len(msgs)-1] // we only care about the latest value as it's a cumulative counter
-	if tailMsg.NN == 0 {
+	tailMsg := &batch.hs[numRead-1] // we only care about the latest value as it's a cumulative counter
+	oobn := int(tailMsg.Hdr.Controllen)
+	if oobn == 0 {
 		return
 	}
-	rxqOverflows, err := getRXQOverflowsFromControl(tailMsg.OOB[:tailMsg.NN])
+	oob := batch.oobSlot(numRead - 1)
+	if oobn > len(oob) {
+		oobn = len(oob)
+	}
+	rxqOverflows, err := getRXQOverflowsFromControl(oob[:oobn])
 	if err != nil {
 		return
 	}
@@ -426,16 +484,24 @@ const (
 	// enabled. If we supply less than this, coalesced datagrams may be silently
 	// truncated by the kernel.
 	groEnabledSlotSize = 1<<16 - 1
-	// groDisabledSlotSize is the size to supply per recvmmsg() slot when GRO is
-	// disabled. It's ~twice the size of max Ethernet MTU, but smaller than
-	// [ReadSlabMultiple]. Without GRO we might as well read more datagrams per
-	// syscall, and it's reasonable to expect datagrams to be no larger than this
-	// size.
-	//
-	// TODO: Reconsider divisor. Older kernels without UDP GRO support may
-	// benefit from more slots per recvmmsg syscall. Run benchmarks to inform.
+	// groDisabledSlotSize is the size to supply per recvmmsg() slot on Linux
+	// when GRO is disabled. It's ~twice the size of max Ethernet jumbo MTU
+	// (9000 B), preserving zero truncation on Linux LANs while reading 8
+	// packets per recvmmsg into a 2*65535 slab.
 	groDisabledSlotSize = groEnabledSlotSize / 4
+	// groDisabledSlotSizeAndroid is the recvmmsg() slot size on Android when
+	// GRO is disabled (e.g., kernels < 5.12). Android links do not carry
+	// Ethernet jumbo frames (>4096 B); 4096 B slots fit 31 packets per recvmmsg
+	// into the 2*65535 wireguard-go slab (31 * 4096 = 126976 <= 131070).
+	groDisabledSlotSizeAndroid = 4096
 )
+
+func groDisabledSlotSizeForOS() int {
+	if runtime.GOOS == "android" {
+		return groDisabledSlotSizeAndroid
+	}
+	return groDisabledSlotSize
+}
 
 func (c *linuxBatchingConn) ReadBatch(slab []byte, packets []ReceivedPacket) (n int, err error) {
 	if len(slab) < ReadSlabMultiple {
@@ -450,56 +516,109 @@ func (c *linuxBatchingConn) ReadBatch(slab []byte, packets []ReceivedPacket) (n 
 	recvmmsgSlotSize := groEnabledSlotSize
 	maxMsgsPerRecvmmsgSlot := udpGROCountMax
 	if !c.rxOffload {
-		recvmmsgSlotSize = groDisabledSlotSize
+		recvmmsgSlotSize = groDisabledSlotSizeForOS()
 		maxMsgsPerRecvmmsgSlot = 1
 	}
 	maxMsgCount := min(
 		len(slab)/recvmmsgSlotSize,          // how many slots fit in slab
 		len(packets)/maxMsgsPerRecvmmsgSlot, // how many datagrams fit in packets
-		len(batch.msgs),                     // how many [ipv6.Message] we have
+		len(batch.hs),                       // how many mmsghdrs we have
 	)
-	defer c.putMsgsBatch(batch, maxMsgCount)
-	rem := slab
-	for i := range maxMsgCount {
-		end := recvmmsgSlotSize
-		if len(rem) < recvmmsgSlotSize {
-			end = len(rem)
+	defer c.putMsgsBatch(batch, maxMsgCount, maxMsgCount)
+
+	wantOOB := c.rxOffload || (buildfeatures.HasClientMetrics && c.rxqOverflowsMetric != nil)
+	for {
+		for i := range maxMsgCount {
+			slotStart := i * recvmmsgSlotSize
+			batch.iovs[i].Base = &slab[slotStart]
+			batch.iovs[i].SetLen(recvmmsgSlotSize)
+			hdr := &batch.hs[i].Hdr
+			hdr.Name = (*byte)(unsafe.Pointer(&batch.rxAddrs[i]))
+			hdr.Namelen = unix.SizeofSockaddrInet6
+			hdr.Iov = &batch.iovs[i]
+			hdr.SetIovlen(1)
+			if wantOOB {
+				oob := batch.oobSlot(i)
+				hdr.Control = &oob[0]
+				hdr.SetControllen(len(oob))
+			} else {
+				hdr.Control = nil
+				hdr.SetControllen(0)
+			}
+			hdr.Flags = 0
+			batch.hs[i].Len = 0
 		}
-		batch.msgs[i].Buffers[0] = rem[:end]
-		batch.msgs[i].OOB = batch.msgs[i].OOB[:cap(batch.msgs[i].OOB)]
-		rem = rem[end:]
+
+		numRead, err := c.readBatch(batch, maxMsgCount)
+		runtime.KeepAlive(slab)
+		if err != nil {
+			return 0, err
+		}
+		c.handleRXQOverflowCounter(batch, numRead)
+		n, err = fillReceivedPackets(batch, numRead, recvmmsgSlotSize, packets, c.rxOffload)
+		if err != nil || n > 0 || numRead == 0 {
+			return n, err
+		}
+		// All messages in this batch were discarded (e.g., MSG_TRUNC or
+		// ambiguous MSG_CTRUNC); read again so callers do not observe spurious
+		// (0, nil) reads.
 	}
-	n, err = c.xpc.ReadBatch(batch.msgs[:maxMsgCount], 0)
-	if err != nil {
-		return 0, err
-	}
-	c.handleRXQOverflowCounter(batch.msgs[:n], err)
-	return fillReceivedPackets(batch.msgs[:n], recvmmsgSlotSize, packets, c.rxOffload)
 }
 
-func fillReceivedPackets(msgs []ipv6.Message, slabOffset int, packets []ReceivedPacket, rxOffload bool) (n int, err error) {
-	for i, msg := range msgs {
+func fillReceivedPackets(batch *msgsBatch, numRead int, slabOffset int, packets []ReceivedPacket, rxOffload bool) (n int, err error) {
+	for i := range numRead {
+		flags := batch.hs[i].Hdr.Flags
+		if flags&unix.MSG_TRUNC != 0 {
+			// Discard truncated datagram payloads while preserving valid
+			// neighboring messages in the same recvmmsg batch.
+			continue
+		}
+		msgLen := int(batch.hs[i].Len)
 		var (
 			gsoSize    int
 			start      int
 			numToSplit = 1
 		)
 		if rxOffload {
-			gsoSize, err = getGSOSizeFromControl(msg.OOB[:msg.NN])
-			if err != nil {
-				return n, err
+			ctrunc := flags&unix.MSG_CTRUNC != 0
+			oobn := int(batch.hs[i].Hdr.Controllen)
+			if oobn > 0 {
+				oob := batch.oobSlot(i)
+				if oobn > len(oob) {
+					oobn = len(oob)
+				}
+				var gsoErr error
+				gsoSize, gsoErr = getGSOSizeFromControl(oob[:oobn])
+				if gsoErr != nil {
+					if ctrunc {
+						// Control data was truncated before/within UDP_GRO
+						// metadata; discard this ambiguous message without
+						// failing neighboring messages.
+						continue
+					}
+					return n, gsoErr
+				}
+				if gsoSize > 0 {
+					numToSplit = (msgLen + gsoSize - 1) / gsoSize
+				}
 			}
-			if gsoSize > 0 {
-				numToSplit = (msg.N + gsoSize - 1) / gsoSize
+			if ctrunc && gsoSize == 0 {
+				// Control buffer overflowed and UDP_GRO segment metadata is
+				// missing; discard rather than misdelivering coalesced
+				// datagrams as a single packet.
+				continue
 			}
 		}
-		addrPort := msg.Addr.(*net.UDPAddr).AddrPort()
+		addrPort, err := decodeSockaddr(&batch.rxAddrs[i], batch.hs[i].Hdr.Namelen)
+		if err != nil {
+			return n, err
+		}
 		regionOffset := i * slabOffset // region may contain multiple coalesced packets
 		for j := 0; j < numToSplit; j++ {
 			if n >= len(packets) {
 				return n, fmt.Errorf("%w: filling received packet metadata resulted in overflow", io.ErrShortBuffer)
 			}
-			end := msg.N
+			end := msgLen
 			if gsoSize > 0 && start+gsoSize < end {
 				end = start + gsoSize
 			}
@@ -536,20 +655,21 @@ func tryEnableRXQOverflowsCounter(pconn nettype.PacketConn) (enabled bool) {
 			return
 		}
 		rc.Control(func(fd uintptr) {
-			enabled = syscall.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RXQ_OVFL, 1) == nil
+			enabled = unix.SetsockoptInt(int(fd), unix.SOL_SOCKET, unix.SO_RXQ_OVFL, 1) == nil
 		})
 	}
 	return enabled
 }
 
-// tryEnableUDPOffload attempts to enable the UDP_GRO socket option on pconn,
-// and returns two booleans indicating TX and RX UDP offload support. If knobs
-// is non-nil, UDP GSO and/or UDP GRO may be disabled via control-plane node
-// attributes.
-func tryEnableUDPOffload(pconn nettype.PacketConn, knobs *controlknobs.Knobs) (hasTX bool, hasRX bool) {
+// tryEnableUDPOffload attempts to enable the UDP_GRO socket option on pconn
+// (when allowGRO is true), probes UDP_SEGMENT (GSO), and returns two booleans
+// indicating TX and RX UDP offload support. If knobs is non-nil, UDP GSO and/or
+// UDP GRO may be disabled via control-plane node attributes.
+func tryEnableUDPOffload(pconn nettype.PacketConn, knobs *controlknobs.Knobs, allowGRO bool) (hasTX bool, hasRX bool) {
 	disableGSO := envknob.Bool("TS_DEBUG_DISABLE_UDP_GSO") ||
 		(knobs != nil && knobs.DisableUDPGSO.Load())
-	disableGRO := envknob.Bool("TS_DEBUG_DISABLE_UDP_GRO") ||
+	disableGRO := !allowGRO ||
+		envknob.Bool("TS_DEBUG_DISABLE_UDP_GRO") ||
 		(knobs != nil && knobs.DisableUDPGRO.Load())
 	if c, ok := pconn.(*net.UDPConn); ok {
 		rc, err := c.SyscallConn()
@@ -559,11 +679,11 @@ func tryEnableUDPOffload(pconn nettype.PacketConn, knobs *controlknobs.Knobs) (h
 		err = rc.Control(func(fd uintptr) {
 			var errSyscall error
 			if !disableGSO {
-				_, errSyscall = syscall.GetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_SEGMENT)
+				_, errSyscall = unix.GetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_SEGMENT)
 				hasTX = errSyscall == nil
 			}
 			if !disableGRO {
-				errSyscall = syscall.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 1)
+				errSyscall = unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 1)
 				hasRX = errSyscall == nil
 			}
 		})
@@ -591,23 +711,21 @@ func getGSOSizeFromControl(control []byte) (int, error) {
 
 // setGSOSizeInControl sets a socket control message in control containing
 // gsoSize with an associated cmsg type of UDP_SEGMENT, which we are responsible
-// for populating prior to writing towards the kernel. If len(control) < controlMessageSize
-// control's len will be set to 0.
+// for populating prior to writing towards the kernel. If cap(control) <
+// unix.CmsgSpace(2), control's len will be set to 0.
 func setGSOSizeInControl(control *[]byte, gsoSize uint16) {
 	*control = (*control)[:0]
-	if cap(*control) < int(unsafe.Sizeof(unix.Cmsghdr{})) {
+	space := unix.CmsgSpace(2)
+	if cap(*control) < int(unsafe.Sizeof(unix.Cmsghdr{})) || cap(*control) < space {
 		return
 	}
-	if cap(*control) < controlMessageSize {
-		return
-	}
-	*control = (*control)[:cap(*control)]
+	*control = (*control)[:space]
+	clear(*control)
 	hdr := (*unix.Cmsghdr)(unsafe.Pointer(&(*control)[0]))
 	hdr.Level = unix.SOL_UDP
 	hdr.Type = unix.UDP_SEGMENT
 	hdr.SetLen(unix.CmsgLen(2))
 	binary.NativeEndian.PutUint16((*control)[unix.SizeofCmsghdr:], gsoSize)
-	*control = (*control)[:unix.CmsgSpace(2)]
 }
 
 var (
@@ -639,66 +757,53 @@ func getRXQOverflowsMetric(name string) *clientmetric.Metric {
 
 // TryUpgradeToConn probes the capabilities of the OS and pconn, and upgrades
 // pconn to a [Conn] if appropriate. If len(rxqOverflowsMetricName) is
-// nonzero, then read ops will propagate the SO_RXQ_OVFL control message counter
-// to a clientmetric with the supplied name. If knobs is non-nil, UDP GSO
-// and/or UDP GRO may be disabled via control-plane node attributes.
+// nonzero and client metrics are compiled in, then read ops will propagate the
+// SO_RXQ_OVFL control message counter to a clientmetric with the supplied name.
+// If knobs is non-nil, UDP GSO and/or UDP GRO may be disabled via control-plane
+// node attributes.
 func TryUpgradeToConn(pconn nettype.PacketConn, network string, rxqOverflowsMetricName string, knobs *controlknobs.Knobs) nettype.PacketConn {
-	if runtime.GOOS != "linux" {
-		// Exclude Android.
+	if runtime.GOOS != "linux" && runtime.GOOS != "android" {
 		return pconn
 	}
 	if network != "udp4" && network != "udp6" {
 		return pconn
 	}
-	osVer := hostinfo.GetOSVersion()
-	if strings.HasPrefix(osVer, "2.") {
-		// recvmmsg/sendmmsg were added in 2.6.33, but we support down to
-		// 2.6.32 for old NAS devices. See https://github.com/tailscale/tailscale/issues/6807.
-		// As a cheap heuristic: if the Linux kernel starts with "2", just
-		// consider it too old for mmsg. Nobody who cares about performance runs
-		// such ancient kernels. UDP offload was added much later, so no
-		// upgrades are available.
+	major, minor, patch, ok := kernelVersion()
+	if !ok || !kernelVersionAtLeast(major, minor, patch, 2, 6, 33) {
+		// recvmmsg was added in Linux 2.6.33 (sendmmsg in 3.0; if sendmmsg
+		// returns ENOSYS/EPERM at runtime we transparently fall back to
+		// sendmsg). Fall back safely to pconn on older kernels or if uname fails.
 		return pconn
 	}
 	uc, ok := pconn.(*net.UDPConn)
 	if !ok {
 		return pconn
 	}
+	rc, err := uc.SyscallConn()
+	if err != nil {
+		return pconn
+	}
 	b := &linuxBatchingConn{
-		pc: uc,
-		msgsPool: sync.Pool{
-			New: func() any {
-				ua := &net.UDPAddr{
-					IP: make([]byte, 16),
-				}
-				msgs := make([]ipv6.Message, MaximumWriteBatchSize)
-				for i := range msgs {
-					msgs[i].Buffers = make([][]byte, 1)
-					msgs[i].Addr = ua
-					msgs[i].OOB = make([]byte, controlMessageSize)
-				}
-				return &msgsBatch{
-					writeBatchToUDPAddr: ua,
-					msgs:                msgs,
-				}
-			},
+		pc:   uc,
+		rc:   rc,
+		isV6: network == "udp6",
+	}
+	b.msgsPool = sync.Pool{
+		New: func() any {
+			return newMsgsBatch(b)
 		},
 	}
-	switch network {
-	case "udp4":
-		b.xpc = ipv4.NewPacketConn(uc)
-	case "udp6":
-		b.xpc = ipv6.NewPacketConn(uc)
-	default:
-		panic("bogus network")
-	}
-	var txOffload bool
-	txOffload, b.rxOffload = tryEnableUDPOffload(uc, knobs)
+	// Gate UDP_GRO to kernel >= 5.12 (matching wireguard-go/conn/controlfns_linux.go)
+	// to avoid early 5.0-5.11 kernel GRO bugs on Android 11 / Linux 5.4 & 5.10.
+	// UDP_SEGMENT (GSO) is still probed via GetsockoptInt(UDP_SEGMENT).
+	allowGRO := kernelVersionAtLeast(major, minor, patch, 5, 12, 0)
+	txOffload, rxOffload := tryEnableUDPOffload(uc, knobs, allowGRO)
 	b.txOffload.Store(txOffload)
+	b.rxOffload = rxOffload
 	if knobs != nil {
 		b.neverGSOEqualTail = &knobs.NeverGSOEqualTail
 	}
-	if len(rxqOverflowsMetricName) > 0 && tryEnableRXQOverflowsCounter(uc) {
+	if buildfeatures.HasClientMetrics && len(rxqOverflowsMetricName) > 0 && tryEnableRXQOverflowsCounter(uc) {
 		// Don't register the metric unless the socket option has been
 		// successfully set, otherwise we will report a misleading zero value
 		// counter on the wire. This is one reason why we prefer to handle

@@ -280,6 +280,27 @@ impl Tcb {
             .saturating_add_signed(advance - i64::from(self.rcv_cap));
     }
 
+    /// Runs Accepted-Only DRS and receive-window publication after a gather flush commits newly
+    /// accepted bytes into `state.recv_consumed`. Preserves delayed ACK on ordinary post-ramp
+    /// in-order segments; requests an immediate ACK only when a window update was already due
+    /// (including zero-window reopen) or DRS materially expanded `rcv_cap`.
+    pub(crate) fn on_accepted_receive(&mut self, now: u64, state: &mut SharedState) -> bool {
+        if !state.established || matches!(self.state, State::Closed | State::TimeWait) {
+            return false;
+        }
+        let old_cap = self.rcv_cap;
+        let was_due = state.window_update_due();
+        self.measure_receive(now, state);
+        self.update_receive_window(state);
+        let grew = self.rcv_cap > old_cap
+            && self.rcv_published.since(self.rcv_adv) >= self.window_update_threshold();
+        if grew || (was_due && (self.rcv_published.gt(self.rcv_adv) || self.ack_pending)) {
+            self.ack_now = true;
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn on_window_update(&mut self, state: &mut SharedState) {
         if state.established
             && !matches!(self.state, State::Closed | State::TimeWait)
@@ -359,5 +380,97 @@ mod tests {
         state.recv_consumed = u64::from(tcb.mss);
         tcb.update_receive_window(&mut state);
         assert_eq!(tcb.rcv_published, full_edge + tcb.mss);
+    }
+
+    #[test]
+    fn drs_counts_only_accepted_bytes_not_unflushed_or_blocked_gather() {
+        let mut tcb = receiver();
+        tcb.negotiate(&TcpOptions {
+            window_scale: Some(0),
+            ..TcpOptions::default()
+        });
+        let mut state = SharedState::default();
+        state.established = true;
+        tcb.initialize_receive_window(Seq(1000));
+        tcb.rtt.sample(1_000, 1_000);
+        tcb.drs_time = 0;
+
+        let initial_cap = tcb.rcv_cap;
+        // Simulate 128 KiB received in-order, but passthrough socket returned WouldBlock so bytes
+        // were queued into `state.recv` rather than accepted into `state.recv_consumed`.
+        let pool = ChunkPool::default();
+        state.recv.push(&pool, &vec![0xabu8; 128 * 1024]);
+        tcb.rcv_nxt = Seq(1000) + 128 * 1024;
+        tcb.delivered_total = 128 * 1024;
+        tcb.measure_receive(2_000, &state);
+        assert_eq!(
+            tcb.rcv_cap, initial_cap,
+            "blocked/queued bytes must not grow DRS receive window"
+        );
+        assert_eq!(tcb.drs_copied, 0);
+
+        // Once the passthrough flush actually accepts 128 KiB, Accepted-Only DRS grows rcv_cap to
+        // 2 * 128 KiB = 256 KiB and requests an immediate window update ACK.
+        state.recv.consume(&pool, 128 * 1024);
+        state.record_passed(128 * 1024);
+        let ack_due = tcb.on_accepted_receive(3_500, &mut state);
+        assert!(ack_due);
+        assert!(tcb.ack_now);
+        assert_eq!(tcb.rcv_cap, 256 * 1024);
+        assert_eq!(tcb.drs_copied, 128 * 1024);
+    }
+
+    #[test]
+    fn on_accepted_receive_preserves_delayed_ack_after_ramp_unless_window_due_or_drs_grows() {
+        let mut tcb = receiver();
+        tcb.negotiate(&TcpOptions {
+            window_scale: Some(0),
+            ..TcpOptions::default()
+        });
+        let mut state = SharedState::default();
+        state.established = true;
+        let base = Seq(10_000);
+        tcb.initialize_receive_window(base);
+        tcb.rtt.sample(10_000, 10_000);
+        tcb.drs_time = 10_000;
+        // Advance past ACK_RAMP with an already-acknowledged baseline.
+        tcb.delivered_total = ACK_RAMP;
+        state.recv_consumed = ACK_RAMP;
+        tcb.drs_copied = ACK_RAMP;
+        tcb.drs_space = 64 * 1024;
+        tcb.ack_sent = base;
+
+        // One small (< 2 * MSS) in-order segment arrives and is accepted immediately via gather
+        // flush without exhausting the receive window or expanding `rcv_cap`.
+        let small = 500usize;
+        tcb.commit_received(small, 0, &mut state);
+        tcb.ack_pending = true;
+        tcb.ack_at = Some(15_000 + DELAYED_ACK);
+        tcb.update_receive_window(&mut state);
+        state.record_passed(small);
+
+        let ack_due = tcb.on_accepted_receive(15_000, &mut state);
+        assert!(
+            !ack_due && !tcb.ack_now,
+            "ordinary post-ramp small gather flush must preserve 25 ms delayed ACK"
+        );
+        assert!(tcb.ack_pending);
+        assert_eq!(tcb.ack_at, Some(15_000 + DELAYED_ACK));
+        assert_eq!(tcb.rcv_published, base + small as u32 + tcb.rcv_cap);
+
+        // Zero-window reopen: peer fills the entire advertised window while unread, then gather
+        // accepts >= 1 MSS of bytes -> window update IS due and requests an immediate ACK.
+        tcb.rcv_adv = tcb.rcv_published;
+        let fill = tcb.rcv_adv.since(tcb.rcv_nxt) as usize;
+        tcb.commit_received(fill, 0, &mut state);
+        tcb.update_receive_window(&mut state);
+        assert!(!state.window_update_due());
+        state.record_passed(tcb.mss as usize);
+        assert!(state.window_update_due());
+        let reopen_ack = tcb.on_accepted_receive(16_000, &mut state);
+        assert!(
+            reopen_ack && tcb.ack_now,
+            "zero-window reopen after gather flush must emit immediate window update ACK"
+        );
     }
 }

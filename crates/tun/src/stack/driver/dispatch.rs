@@ -22,7 +22,7 @@ const TAG_DNS: u32 = 1;
 
 enum Route {
     Local,
-    Reserved,
+    Reserved(u64),
     Forwarded,
 }
 
@@ -39,16 +39,26 @@ impl QueueRole {
         let QueueRole::Multi { index, queues } = self else {
             return Route::Local;
         };
-        let owner = if syn {
-            queues.claim((local, remote), *index)
-        } else {
-            queues.owner(&(local, remote)).unwrap_or(*index)
-        };
-        if owner == *index {
-            return if syn { Route::Reserved } else { Route::Local };
+        let key = (local, remote);
+        if !syn {
+            let owner = queues.owner(&key).unwrap_or(*index);
+            if owner == *index {
+                return Route::Local;
+            }
+            if !queues.forward(owner, packet) {
+                stats.rx_handoff.fetch_add(1, Ordering::Relaxed);
+            }
+            return Route::Forwarded;
         }
-        if !queues.forward(owner, packet) {
+        let claim = queues.claim(key, *index);
+        if claim.owner == *index {
+            return claim.epoch.map_or(Route::Local, Route::Reserved);
+        }
+        if !queues.forward(claim.owner, packet) {
             stats.rx_handoff.fetch_add(1, Ordering::Relaxed);
+            if let Some(epoch) = claim.created {
+                queues.release_reservation(&key, claim.owner, epoch);
+            }
         }
         Route::Forwarded
     }
@@ -205,7 +215,7 @@ impl<D: Device> Driver<D> {
                 .route_unbound(local, remote, syn, view.packet, &self.pool.stats)
             {
                 Route::Forwarded => return,
-                Route::Reserved => Some((local, remote)),
+                Route::Reserved(epoch) => Some(((local, remote), epoch)),
                 Route::Local => None,
             }
         } else {
@@ -229,11 +239,11 @@ impl<D: Device> Driver<D> {
             },
             gather,
         );
-        if let Some(key) = reserved
+        if let Some((key, epoch)) = reserved
             && let QueueRole::Multi { index, queues } = &self.queue
             && !self.tcp.owns(key.0, key.1)
         {
-            queues.release_unopened(&key, *index);
+            queues.release_reservation(&key, *index, epoch);
         }
         match result {
             TcpInput::Refused => {

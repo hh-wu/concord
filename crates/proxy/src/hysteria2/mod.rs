@@ -4,7 +4,7 @@ pub(crate) mod udp;
 pub(crate) mod wire;
 
 use std::io;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -26,8 +26,8 @@ use crate::ctx::{BuildCtx, BuildError};
 use crate::lazy::{HeadFirst, Kick};
 use crate::node::Egress;
 use crate::quic::{LinkTransport, QuicLink, node_crypto};
-use crate::session_slot::{Dial, SessionSlot};
-use crate::util::{parse_bps, parse_ports};
+use crate::session_slot::{Dial, Lease, SessionSlot};
+use crate::util::{lock, parse_bps, parse_ports};
 
 /// quic-go's MaxDatagramSize, the `max_datagram_frame_size` a Hysteria2 server sees from
 /// sing-box and mihomo; quinn would advertise its receive buffer instead.
@@ -35,6 +35,10 @@ const DATAGRAM_FRAME: u64 = 16_383;
 pub(crate) const DEFAULT_STREAM_WINDOW: u64 = 8 * 1024 * 1024;
 pub(crate) const DEFAULT_CONN_WINDOW: u64 = DEFAULT_STREAM_WINDOW * 5 / 2;
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
+/// Close idle Hysteria2 QUIC transport after 60s with 0 active streams/UDP sessions so mobile
+/// radios exit RRC_CONNECTED instead of keeping 10s PINGs alive forever (Lean 4
+/// `idle_reaping_overnight_dominance`).
+const IDLE_REAP: Duration = Duration::from_secs(60);
 pub(crate) const DEFAULT_UDP_MTU: usize = 1200 - 3;
 const MIN_HOP: u64 = 5;
 const DEFAULT_HOP: u64 = 30;
@@ -65,7 +69,7 @@ struct Hysteria2 {
     down: u64,
     udp_mtu: usize,
     handshake_timeout: Option<Duration>,
-    current: SessionSlot<Hy2Conn>,
+    current: Arc<SessionSlot<Hy2Conn>>,
 }
 
 struct AuthReply {
@@ -154,23 +158,24 @@ impl Hysteria2 {
         }))
     }
 
-    async fn offer(&self, cx: &DialCx<'_>) -> io::Result<Arc<Hy2Conn>> {
+    async fn offer(&self, cx: &DialCx<'_>) -> io::Result<Lease<Hy2Conn>> {
         if cx.barred().is_some() {
             let limit = match (self.handshake_timeout, cx.remaining()) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (a, b) => a.or(b),
             };
-            return match limit {
+            let conn = match limit {
                 Some(limit) => tokio::time::timeout(limit, self.establish(cx))
                     .await
-                    .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut))),
-                None => self.establish(cx).await,
+                    .unwrap_or_else(|_| Err(io::Error::from(io::ErrorKind::TimedOut)))?,
+                None => self.establish(cx).await?,
             };
+            return Ok(Lease::untracked(conn));
         }
         match self.handshake_timeout {
             None => {
                 self.current
-                    .offer(
+                    .offer_leased(
                         cx,
                         Hy2Conn::alive,
                         async |cx| self.establish(cx).await,
@@ -180,7 +185,7 @@ impl Hysteria2 {
             }
             Some(limit) => {
                 self.current
-                    .offer_detached(Hy2Conn::alive, cx.remaining(), |dial| {
+                    .offer_detached_leased(Hy2Conn::alive, cx.remaining(), |dial| {
                         self.start_dial(cx.env.clone(), limit, dial);
                     })
                     .await
@@ -207,14 +212,25 @@ impl Hysteria2 {
     async fn open_stream(
         &self,
         cx: &DialCx<'_>,
-    ) -> io::Result<(Arc<Hy2Conn>, quinn::SendStream, quinn::RecvStream)> {
-        crate::quic::open_bi(
+    ) -> io::Result<(Lease<Hy2Conn>, quinn::SendStream, quinn::RecvStream)> {
+        let active = Mutex::new(None);
+        let (conn, send, recv) = crate::quic::open_bi(
             &self.current,
             cx,
-            || self.offer(cx),
+            || async {
+                drop(lock(&active).take());
+                let leased = self.offer(cx).await?;
+                let conn = leased.conn().clone();
+                *lock(&active) = Some(leased);
+                Ok(conn)
+            },
             |conn| &conn.shared.quic.conn,
         )
-        .await
+        .await?;
+        let lease = lock(&active)
+            .take()
+            .unwrap_or_else(|| Lease::untracked(conn));
+        Ok((lease, send, recv))
     }
 }
 
@@ -246,7 +262,12 @@ impl Outbound for Hysteria2 {
         }
         let quic = conn.shared.quic.conn.clone();
         let hub = conn.shared.hub.clone();
-        Ok(Arc::new(Hy2Packets::new(quic, &hub, self.udp_mtu, conn)?))
+        Ok(Arc::new(Hy2Packets::new(
+            quic,
+            &hub,
+            self.udp_mtu,
+            Arc::new(conn),
+        )?))
     }
 
     fn reset_sessions(&self) {
@@ -418,6 +439,10 @@ fn build_hy2(
         hop,
         tasks: ctx.tasks.clone(),
     };
+    let current =
+        SessionSlot::with_idle_reaper(IDLE_REAP, link.tasks.clone(), |conn: Arc<Hy2Conn>| {
+            conn.close();
+        });
     Ok(Arc::new_cyclic(|me| Hysteria2 {
         me: me.clone(),
         info: link
@@ -435,7 +460,7 @@ fn build_hy2(
         },
         handshake_timeout: (opts.handshake_timeout > 0)
             .then(|| Duration::from_secs(u64::from(opts.handshake_timeout))),
-        current: SessionSlot::default(),
+        current,
     }))
 }
 
@@ -850,7 +875,7 @@ mod tests {
                     let pause = offers <= pauses;
                     let (built, cx, entered, released) = (&built, &cx, &entered, &released);
                     async move {
-                        let conn = built.offer(cx).await?;
+                        let conn = built.offer(cx).await?.into_conn();
                         if pause {
                             let _ = entered.send(conn.clone());
                             released.notified().await;
@@ -940,7 +965,7 @@ mod tests {
         stale.shared.quic.conn.closed().await;
 
         let fresh = built.offer(&cx).await.unwrap();
-        assert!(!Arc::ptr_eq(&stale, &fresh));
+        assert!(!Arc::ptr_eq(&stale, fresh.conn()));
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
 
         release.notify_one();
@@ -948,7 +973,7 @@ mod tests {
         let _stream = crate::testing::settled(caller_a).await.unwrap();
         let cached = built.offer(&cx).await.unwrap();
         assert!(
-            Arc::ptr_eq(&fresh, &cached),
+            Arc::ptr_eq(fresh.conn(), cached.conn()),
             "forgetting the stale session must not evict the concurrent replacement"
         );
         assert_eq!(accepted.load(Ordering::SeqCst), 2);
@@ -1061,7 +1086,7 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
         let still_cached = built.offer(&cx).await.unwrap();
         assert!(
-            Arc::ptr_eq(&live, &still_cached),
+            Arc::ptr_eq(live.conn(), still_cached.conn()),
             "a caller timeout waiting for stream credit must not forget a live session"
         );
         assert_eq!(accepted.load(Ordering::SeqCst), 1);
@@ -1245,5 +1270,43 @@ mod tests {
         let _warm = plain.connect(&open, &dst).await.unwrap();
         let barred = DialCx::new(&plain_env, Initiator::Proxy, None).barring(TAILSCALE);
         assert!(plain.connect(&barred, &dst).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn detached_handshake_arms_idle_reaper_after_caller_timeout() {
+        let (port, accepted, _server) = accepting_server(|_| {});
+        let built = loopback_hy2(
+            port,
+            serde_json::json!({"server": "localhost", "handshake-timeout": 5}),
+        );
+        let held = crate::testing::HeldLookup::new();
+        let env = held.env();
+        let short_cx = DialCx::new(
+            &env,
+            Initiator::Other,
+            Some(tokio::time::Instant::now() + Duration::from_millis(50)),
+        );
+        let err = built.offer(&short_cx).await.err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(built.current.dialing_detached());
+        assert!(!built.current.has_reaper());
+
+        // Release the detached handshake after the requesting caller already timed out.
+        held.release();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while built.current.dialing_detached() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("detached handshake never settled");
+
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        assert!(built.current.get(|_| true).0.is_some());
+        assert!(
+            built.current.has_reaper(),
+            "detached settlement must arm the idle reaper even when the caller timed out"
+        );
+        assert_eq!(built.current.active_leases(), 0);
     }
 }

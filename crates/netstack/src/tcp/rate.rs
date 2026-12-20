@@ -7,8 +7,22 @@ use crate::seq::Seq;
 use super::{Phase, Sent, Tcb};
 
 const PACING_UNPACED_SEGMENTS: u64 = 10;
-const PACING_TICK: u64 = 1_000;
+/// Maximum forward pacing lookahead tick (`1 ms` in ns), coalescing small loss-recovery
+/// retransmits to `<= 1,000` wakeups/sec when `rate * 1 ms <= MAX_PACING_BURST_BYTES`.
+const PACING_TICK: u64 = 1_000_000;
+/// Maximum single-timestamp burst allowance ahead of `now_ns` (Lean 4
+/// `bbr_bounded_lookahead_burst_bound`): bounds forward lookahead to
+/// `min(PACING_TICK, MAX_PACING_BURST_BYTES * 1e9 / rate)` so bursts never exceed
+/// `min(rate * 1 ms, 64 KiB) + one admitted frame` at any fixed positive rate.
+const MAX_PACING_BURST_BYTES: u64 = 64 * 1024;
 const TSO_RTT_SHIFT: u32 = 9;
+
+fn pacing_lookahead_ns(rate: u64) -> u64 {
+    let max_burst_ns =
+        u64::try_from(u128::from(MAX_PACING_BURST_BYTES) * 1_000_000_000 / u128::from(rate))
+            .unwrap_or(u64::MAX);
+    PACING_TICK.min(max_burst_ns)
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Delivery {
@@ -186,14 +200,28 @@ impl Tcb {
     }
 
     /// Whether the pacing clock holds the next send back; if so, arms the pacing timer.
+    ///
+    /// Under a non-saturating nanosecond clock (`now * 1000` and `now_ns + lookahead` without
+    /// `u64` overflow), fixed positive pacing rate, and steady-state paced sends
+    /// (`segs_out >= PACING_UNPACED_SEGMENTS`; excluding initial unpaced segments and separate
+    /// TLP/RTO probes in `timers.rs`), bounded forward lookahead
+    /// `min(PACING_TICK, MAX_PACING_BURST_BYTES / rate)` coalesces small retransmits to `<= 1 ms`
+    /// cadence while bounding single-timestamp bursts to `min(rate * 1 ms, 64 KiB) + one admitted
+    /// frame` (Lean 4 `bbr_bounded_lookahead_burst_bound`).
     pub(super) fn pace_blocked(&mut self, now: u64) -> bool {
-        if !self.cc.paced()
-            || self.segs_out < PACING_UNPACED_SEGMENTS
-            || self.pace_next <= (now + PACING_TICK) * 1000
-        {
+        let now_ns = now.saturating_mul(1000);
+        if !self.cc.paced() || self.segs_out < PACING_UNPACED_SEGMENTS {
             return false;
         }
-        self.pace_at = Some(self.pace_next.div_ceil(1000) - PACING_TICK);
+        let lookahead = self
+            .cc
+            .pacing_rate()
+            .filter(|&rate| rate > 0)
+            .map_or(0, pacing_lookahead_ns);
+        if self.pace_next <= now_ns.saturating_add(lookahead) {
+            return false;
+        }
+        self.pace_at = Some(self.pace_next.div_ceil(1000));
         true
     }
 
@@ -202,15 +230,19 @@ impl Tcb {
             return;
         };
         self.segs_out += segments;
-        let now = now * 1000;
+        let now_ns = now.saturating_mul(1000);
         if rate == 0 || self.segs_out < PACING_UNPACED_SEGMENTS {
-            self.pace_next = now;
+            self.pace_next = now_ns;
             return;
         }
-        let stamp = self.pace_next.max(now);
-        let cost = u64::from(len) * 1_000_000_000 / rate;
-        let credit = stamp - self.pace_next;
-        self.pace_next = stamp + cost - (cost / 2).min(credit);
+        // Discard stale oversleep credit (`max(pace_next, now_ns)`) so backward catch-up never
+        // stacks onto the bounded forward lookahead in `pace_blocked` (Lean 4
+        // `bbr_bounded_lookahead_burst_bound` under non-saturating clock, fixed
+        // positive rate, and steady-state pacing guard).
+        let base = self.pace_next.max(now_ns);
+        let cost = u64::try_from((u128::from(len) * 1_000_000_000).div_ceil(u128::from(rate)))
+            .unwrap_or(u64::MAX);
+        self.pace_next = base.saturating_add(cost);
     }
 
     /// `tcp_tso_autosize`: under pacing, a frame carries about a millisecond of the pacing rate.
@@ -237,8 +269,7 @@ mod tests {
     use crate::tcp::TcpConfig;
     use crate::wire::{FLAG_SYN, TcpOptions, TcpSegment};
 
-    #[test]
-    fn the_pacing_timer_fires_once_the_send_is_due() {
+    fn bbr_tcb() -> Tcb {
         let syn = TcpSegment {
             src_port: 5000,
             dst_port: 80,
@@ -253,22 +284,144 @@ mod tests {
             congestion: Congestion::Bbr,
             ..TcpConfig::default()
         };
-        let mut tcb = Tcb::passive(
+        Tcb::passive(
             "10.0.0.1:80".parse().unwrap(),
             "10.0.0.2:5000".parse().unwrap(),
             &syn,
             config,
             Seq(500),
             0,
-        );
+        )
+    }
+
+    #[test]
+    fn the_pacing_timer_fires_once_the_send_is_due() {
+        let mut tcb = bbr_tcb();
         let now = 1_000_000;
+        let lookahead = tcb
+            .cc
+            .pacing_rate()
+            .filter(|&rate| rate > 0)
+            .map_or(0, pacing_lookahead_ns);
         tcb.segs_out = PACING_UNPACED_SEGMENTS;
-        tcb.pace_next = (now + PACING_TICK) * 1000 + 1;
+        tcb.pace_next = now * 1000 + lookahead + 1;
         assert!(tcb.pace_blocked(now));
         let at = tcb.pace_at.unwrap();
+        assert!(at > now);
         assert!(
             !tcb.pace_blocked(at),
             "the pacing timer at {at} µs still finds the send held"
         );
+    }
+
+    #[test]
+    fn bbr_200mbps_loss_retransmits_coalesce_within_1ms_lookahead() {
+        let mut tcb = bbr_tcb();
+        // Feed a ~200 Mbps (25_000_000 B/s) BBR delivery sample, then exit Startup so pacing_rate
+        // stays near 200 Mbps where `lookahead = min(1 ms, 64 KiB / rate) = 1 ms`.
+        tcb.rtt.sample(30_000, 30_000);
+        // Set delivery rate ~8.7 MB/s so HIGH_GAIN (~2.885x) pacing rate is ~25 MB/s (200 Mbps).
+        let sample = crate::bbr::RateSample {
+            delivered: 260_000,
+            interval: 30_000,
+            rtt: 30_000,
+            acked_sacked: 260_000,
+            ..crate::bbr::RateSample::default()
+        };
+        let flow = tcb.flow(60_000);
+        tcb.cc.on_rate_sample(&flow, &sample);
+        let rate = tcb.cc.pacing_rate().unwrap();
+        assert!(
+            (20_000_000..=30_000_000).contains(&rate),
+            "expected ~200 Mbps pacing rate, got {rate} B/s"
+        );
+        assert_eq!(pacing_lookahead_ns(rate), PACING_TICK);
+
+        let now = 100_000u64;
+        tcb.segs_out = PACING_UNPACED_SEGMENTS;
+        tcb.pace_next = now * 1000;
+        let mss_len = 1_228u32;
+        let mut emitted_segs = 0u64;
+        let mut emitted_bytes = 0u64;
+        while !tcb.pace_blocked(now) {
+            tcb.advance_pacing(now, mss_len, 1);
+            emitted_segs += 1;
+            emitted_bytes += u64::from(mss_len);
+            assert!(emitted_segs <= 64, "send loop failed to pace-block");
+        }
+        // Coalesces multiple single-MSS retransmits across the 1 ms lookahead window instead of
+        // blocking after 1 segment (~49 us timer storm).
+        assert!(
+            emitted_segs >= 15,
+            "expected >= 15 coalesced 1,228 B segments in 1 ms at {rate} B/s, got {emitted_segs}"
+        );
+        let max_burst = (rate / 1_000).min(MAX_PACING_BURST_BYTES) + u64::from(mss_len);
+        assert!(
+            emitted_bytes <= max_burst,
+            "emitted {emitted_bytes} B exceeded min(rate*1ms, 64KiB)+mss ({max_burst} B)"
+        );
+        let at = tcb.pace_at.unwrap();
+        assert!(
+            at >= now + 1_000,
+            "next pacing timer must sleep >= 1 ms to prevent micro-timer storm (got {} us)",
+            at.saturating_sub(now)
+        );
+        assert!(!tcb.pace_blocked(at));
+    }
+
+    #[test]
+    fn bbr_high_rate_10gbps_single_timestamp_burst_is_strictly_bounded() {
+        let mut tcb = bbr_tcb();
+        // Feed a ~10 Gbps (1_250_000_000 B/s) delivery sample so pacing_rate >= 10 Gbps and
+        // `lookahead = MAX_PACING_BURST_BYTES * 1e9 / rate < 1 ms`.
+        tcb.rtt.sample(1_000, 1_000);
+        let sample = crate::bbr::RateSample {
+            delivered: 1_250_000,
+            interval: 1_000,
+            rtt: 1_000,
+            acked_sacked: 1_250_000,
+            ..crate::bbr::RateSample::default()
+        };
+        let flow = tcb.flow(2_000);
+        tcb.cc.on_rate_sample(&flow, &sample);
+        let rate = tcb.cc.pacing_rate().unwrap();
+        assert!(
+            rate >= 1_250_000_000,
+            "expected >= 10 Gbps rate, got {rate}"
+        );
+        assert!(pacing_lookahead_ns(rate) < PACING_TICK);
+
+        // Simulate a 5 ms coarse timer oversleep (now = 10_000 us, pace_next = 5_000_000 ns)
+        // and run a full multi-frame send loop at a single timestamp `now`.
+        let now = 10_000u64;
+        tcb.segs_out = PACING_UNPACED_SEGMENTS;
+        tcb.pace_next = 5_000_000;
+        let frame_len = 58_944u32;
+        let mut emitted_frames = 0u64;
+        let mut emitted_bytes = 0u64;
+        let mut prev_pace = tcb.pace_next;
+        while !tcb.pace_blocked(now) {
+            tcb.advance_pacing(now, frame_len, 48);
+            assert!(
+                tcb.pace_next >= prev_pace,
+                "pacing clock must advance monotonically"
+            );
+            prev_pace = tcb.pace_next;
+            emitted_frames += 1;
+            emitted_bytes += u64::from(frame_len);
+            assert!(emitted_frames <= 16, "send loop failed to pace-block");
+        }
+        // Lean 4 `bbr_bounded_lookahead_burst_bound`:
+        // total_bytes <= min(rate * 1 ms, MAX_PACING_BURST_BYTES) + max_frame <= 124_480 B.
+        assert!(
+            emitted_bytes <= MAX_PACING_BURST_BYTES + u64::from(frame_len),
+            "single-timestamp burst {emitted_bytes} exceeded Lean 4 bound {}",
+            MAX_PACING_BURST_BYTES + u64::from(frame_len)
+        );
+        assert!(
+            emitted_frames <= 2,
+            "expected <= 2 full GSO frames per timestamp, got {emitted_frames}"
+        );
+        assert!(tcb.pace_at.unwrap() > now);
     }
 }

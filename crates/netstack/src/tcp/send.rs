@@ -120,11 +120,16 @@ impl Tcb {
         let segment = u16::try_from(segment)
             .ok()
             .filter(|&segment| segment > 0 && payload > usize::from(segment));
+        let emit_checksum = if segment.is_some() {
+            egress.gso_checksum()
+        } else {
+            checksum
+        };
         let mut head = [0u8; MAX_HEAD];
         let mut slices = [IoSlice::new(&[]); PAYLOAD_SLICES];
         let mut encoded = false;
         let direct = if payload > 0
-            && checksum == L4Checksum::Pseudo
+            && emit_checksum == L4Checksum::Pseudo
             && let Some(count) = state.send.slices_at(offset, payload, &mut slices)
             && let Some(head_len) = emit_tcp_head(&mut head, &header, &options, payload)
         {
@@ -138,11 +143,6 @@ impl Tcb {
             false
         };
         let sent = direct || {
-            let emit_checksum = if segment.is_some() {
-                egress.gso_checksum()
-            } else {
-                checksum
-            };
             let mut build = |buf: &mut [u8]| {
                 let result = emit_tcp(buf, &header, &options, payload, emit_checksum, |body| {
                     if payload == 0 {

@@ -51,3 +51,4 @@ mod testing;
 
 pub use build::build_outbound;
 pub use ctx::{BuildCtx, BuildError, Clock};
+pub use stack::trim_pools;

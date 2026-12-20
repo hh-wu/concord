@@ -13,6 +13,7 @@ import (
 	"github.com/sagernet/tailscale/control/controlknobs"
 	"github.com/sagernet/tailscale/net/batching"
 	"github.com/sagernet/tailscale/net/netaddr"
+	"github.com/sagernet/tailscale/net/neterror"
 	"github.com/sagernet/tailscale/net/packet"
 	"github.com/sagernet/tailscale/net/sockopts"
 	"github.com/sagernet/tailscale/syncs"
@@ -115,6 +116,24 @@ func (c *RebindingUDPConn) readFromWithInitPconn(i int, pconn nettype.PacketConn
 	}
 }
 
+func translateBatchProgress(totalSent int, err error) error {
+	if totalSent <= 0 || err == nil {
+		return err
+	}
+	var progress interface{ BatchProgress() (int, bool) }
+	if !errors.As(err, &progress) {
+		return err
+	}
+	sent, known := progress.BatchProgress()
+	if !known || sent < 0 {
+		return err
+	}
+	if pwe, ok := errors.AsType[*neterror.PartialWriteError](err); ok {
+		return &neterror.PartialWriteError{Sent: totalSent + sent, Err: pwe.Err}
+	}
+	return &neterror.PartialWriteError{Sent: totalSent + sent, Err: err}
+}
+
 // WriteWireGuardBatchTo writes buffs to addr. It serves primarily as an alias
 // for [batching.Conn.WriteBatchTo], with fallback to single packet operations
 // if c.pconn is not a [batching.Conn].
@@ -132,11 +151,13 @@ func (c *RebindingUDPConn) WriteWireGuardBatchTo(flow int, buffs [][]byte, addr 
 		Protocol: packet.GeneveProtocolWireGuard,
 		VNI:      addr.vni,
 	}
-	for {
+	remaining := buffs
+	totalSent := 0
+	for len(remaining) > 0 {
 		i, pconn := c.sendConn(flow)
 		b, ok := pconn.(batching.Conn)
 		if !ok {
-			for _, buf := range buffs {
+			for idx, buf := range remaining {
 				if gh.VNI.IsSet() {
 					gh.Encode(buf)
 				} else {
@@ -144,20 +165,54 @@ func (c *RebindingUDPConn) WriteWireGuardBatchTo(flow int, buffs [][]byte, addr 
 				}
 				_, err := c.writeToUDPAddrPortWithInitPconn(i, pconn, buf, addr.ap)
 				if err != nil {
+					if totalSent > 0 || idx > 0 {
+						return &neterror.PartialWriteError{Sent: totalSent + idx, Err: err}
+					}
 					return err
 				}
 			}
 			return nil
 		}
-		err := b.WriteBatchTo(buffs, addr.ap, gh, offset)
+		err := b.WriteBatchTo(remaining, addr.ap, gh, offset)
 		if err != nil {
-			if pconn != c.currentConn(i) {
-				continue
+			if errGSO, ok := errors.AsType[neterror.ErrUDPGSODisabled](err); ok {
+				// Concord: WriteBatchTo already handled GSO disable + suffix
+				// fallback on pconn; never replay across a concurrent rebind.
+				// Translate any known nested RetryErr progress into
+				// original-batch coordinates while preserving the outer wrapper.
+				if totalSent > 0 && errGSO.RetryErr != nil {
+					if translated := translateBatchProgress(totalSent, errGSO.RetryErr); translated != errGSO.RetryErr {
+						return neterror.ErrUDPGSODisabled{
+							OnLaddr:  errGSO.OnLaddr,
+							RetryErr: translated,
+						}
+					}
+				}
+				return err
 			}
-			return err
+			var progress interface{ BatchProgress() (int, bool) }
+			sent, known := 0, false
+			if errors.As(err, &progress) {
+				sent, known = progress.BatchProgress()
+			}
+			if pconn != c.currentConn(i) {
+				if known && sent >= 0 {
+					if sent >= len(remaining) {
+						return nil
+					}
+					totalSent += sent
+					remaining = remaining[sent:]
+					continue
+				}
+				// Concord: progress is unknown; prohibit whole-batch replay
+				// across a socket rebind to preserve exact-once transmission.
+				return err
+			}
+			return translateBatchProgress(totalSent, err)
 		}
-		return err
+		return nil
 	}
+	return nil
 }
 
 // ReadBatch is an alias for [batching.Conn.ReadBatch] with fallback to single

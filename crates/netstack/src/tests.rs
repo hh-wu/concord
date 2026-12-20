@@ -1842,3 +1842,951 @@ async fn shutdown_resets_every_connection_but_one_in_time_wait() {
     }
     assert!(link.client.is_empty(), "every peer took its reset");
 }
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn attached_gather_flush_preserves_delayed_ack_after_ramp() {
+    use concord_common::DirectIo;
+
+    let mut link = Link::new(0, 0);
+    let (client_addr, server_addr) = addrs();
+    let mut client = link
+        .client
+        .connect(client_addr, server_addr, Congestion::Cubic)
+        .unwrap();
+    drive(&mut link, |l| !l.accepted.is_empty(), 10).await;
+    let mut server = link.accepted.pop().unwrap();
+    while link.step() {}
+
+    let (near, mut far) = small_buffer_pair(256 * 1024).await;
+    let _attached = server.attach_owned(&mut Some(near.into())).unwrap();
+    link.server.poll(&mut link.to_client);
+
+    // Transfer 300 KiB (> 256 KiB ACK_RAMP) with an active loopback consumer so delayed ACK is
+    // armed and the receive window is open and settled.
+    let ramp = pattern(300 * 1024, 9);
+    let expected_ramp = ramp.clone();
+    let reader = tokio::spawn(async move {
+        let mut got = vec![0u8; expected_ramp.len()];
+        far.read_exact(&mut got).await.unwrap();
+        assert_eq!(got, expected_ramp);
+        far
+    });
+    let writer = tokio::spawn(async move {
+        client.write_all(&ramp).await.unwrap();
+        client
+    });
+    drive(
+        &mut link,
+        |_| reader.is_finished() && writer.is_finished(),
+        200,
+    )
+    .await;
+    let mut far = reader.await.unwrap();
+    let mut client = writer.await.unwrap();
+    while link.step() {}
+    tokio::time::advance(Duration::from_millis(50)).await;
+    while link.step() {}
+    // Settle any pending DRS window expansion from the ramp so the subsequent small segment tests
+    // steady-state post-ramp receive behavior rather than initial DRS growth.
+    let settle = pattern(32, 11);
+    client.write_all(&settle).await.unwrap();
+    let mut got_settle = [0u8; 32];
+    let settle_reader = tokio::spawn(async move {
+        far.read_exact(&mut got_settle).await.unwrap();
+        assert_eq!(got_settle, settle.as_slice());
+        far
+    });
+    drive(&mut link, |_| settle_reader.is_finished(), 20).await;
+    let mut far = settle_reader.await.unwrap();
+    tokio::time::advance(Duration::from_millis(50)).await;
+    while link.step() {}
+    assert!(link.to_client.packets.is_empty());
+    assert!(link.to_server.packets.is_empty());
+
+    // Send one small (< 2 * MSS) in-order segment and deliver it through input_gathered + flush.
+    let tail = pattern(500, 17);
+    client.write_all(&tail).await.unwrap();
+    link.client.poll(&mut link.to_server);
+    let segs = std::mem::take(&mut link.to_server.packets);
+    assert_eq!(segs.len(), 1, "expected one small segment");
+
+    let mut gather = crate::Gather::default();
+    let Ok(Parsed::Packet(view)) = parse_packet(&segs[0]) else {
+        panic!("stack emitted a bad packet");
+    };
+    let res = link.server.input_gathered(
+        view.src,
+        view.dst,
+        view.l4,
+        &mut link.to_client,
+        |_, _| Admit::Accept(7),
+        &mut gather,
+    );
+    assert!(!matches!(res, TcpInput::Dropped(_)), "{res:?}");
+    link.server.flush(&mut gather);
+    let next_due = link.server.poll(&mut link.to_client);
+    assert!(
+        link.to_client.packets.is_empty(),
+        "attached gather flush on a single post-ramp segment must not defeat 25 ms delayed ACK"
+    );
+    assert!(next_due.is_some(), "delayed ACK timer must remain armed");
+
+    // Advance 25 ms and verify the delayed ACK now fires cleanly while the socket received tail.
+    tokio::time::advance(Duration::from_millis(25)).await;
+    link.server.poll(&mut link.to_client);
+    assert_eq!(
+        link.to_client.packets.len(),
+        1,
+        "delayed ACK must fire after 25 ms"
+    );
+    let mut got_tail = vec![0u8; tail.len()];
+    far.read_exact(&mut got_tail).await.unwrap();
+    assert_eq!(got_tail, tail);
+    drop(server);
+}
+
+#[derive(Default)]
+struct FrameRecorder {
+    dst_ports: Vec<u16>,
+    frame_lens: Vec<usize>,
+    limit: Option<usize>,
+    segment_limit: usize,
+    max_segments: Option<usize>,
+    in_place: bool,
+    placed: usize,
+}
+
+impl FrameRecorder {
+    fn record_header(&mut self, packet: &[u8]) {
+        if let Ok(Parsed::Packet(view)) = parse_packet(packet)
+            && let Ok(seg) = parse_tcp(view.l4)
+        {
+            self.dst_ports.push(seg.dst_port);
+            self.frame_lens.push(packet.len());
+        }
+    }
+}
+
+impl Egress for FrameRecorder {
+    fn send(&mut self, build: &mut dyn FnMut(&mut [u8]) -> Option<usize>) -> bool {
+        if self
+            .limit
+            .is_some_and(|limit| self.dst_ports.len() >= limit)
+        {
+            return false;
+        }
+        let mut buf = vec![0u8; self.segment_limit.max(2048) + 128];
+        let Some(n) = build(&mut buf) else {
+            return true;
+        };
+        if let Some(pkt) = buf.get(..n) {
+            self.record_header(pkt);
+        }
+        true
+    }
+
+    fn checksum(&self) -> L4Checksum {
+        if self.in_place {
+            L4Checksum::Pseudo
+        } else {
+            L4Checksum::Full
+        }
+    }
+
+    fn segment_limit(&self) -> usize {
+        self.segment_limit
+    }
+
+    fn max_segments(&self) -> usize {
+        self.max_segments.unwrap_or(usize::MAX)
+    }
+
+    fn send_segmented(
+        &mut self,
+        _segment: u16,
+        build: &mut dyn FnMut(&mut [u8]) -> Option<usize>,
+    ) -> bool {
+        self.send(build)
+    }
+
+    fn send_in_place(&mut self, _segment: u16, head: &[u8], _payload: &[IoSlice<'_>]) -> bool {
+        if !self.in_place
+            || self
+                .limit
+                .is_some_and(|limit| self.dst_ports.len() >= limit)
+        {
+            return false;
+        }
+        self.placed += 1;
+        let total = head.len() + _payload.iter().map(|slice| slice.len()).sum::<usize>();
+        // `head` holds the complete IP + TCP header, enough to read `dst_port`.
+        if let Some(dst_port) = crate::wire::be16(head, crate::wire::IPV4_HEADER + 2) {
+            self.dst_ports.push(dst_port);
+            self.frame_lens.push(total);
+        }
+        true
+    }
+}
+
+async fn setup_ramped_cubic_flows(
+    count: usize,
+    ramp_bytes: usize,
+) -> (Link, Vec<NetStream>, Vec<u16>) {
+    let mut link = Link::new(0, 0);
+    let (first, server_addr) = addrs();
+    let expected_ports: Vec<u16> = (0..count as u16).map(|i| first.port() + i).collect();
+    let mut clients = Vec::with_capacity(count);
+    for &port in &expected_ports {
+        let local = SocketAddr::new(first.ip(), port);
+        clients.push(
+            link.client
+                .connect(local, server_addr, Congestion::Cubic)
+                .unwrap(),
+        );
+    }
+    drive(&mut link, |l| l.accepted.len() == count, 30).await;
+    while link.step() {}
+
+    // Ramp cwnd and peer DRS receive windows across two RTT intervals so each flow opens well
+    // past 3 full 59 KiB GSO frames (`>= 256 KiB` peer window + `cwnd`).
+    let warmup = vec![0x11u8; ramp_bytes];
+    let mut clients = clients;
+    for _round in 0..2usize {
+        tokio::time::advance(Duration::from_millis(5)).await;
+        let mut readers = Vec::with_capacity(count);
+        for mut client in clients {
+            readers.push(tokio::spawn(async move {
+                let mut got = vec![0u8; ramp_bytes];
+                client.read_exact(&mut got).await.unwrap();
+                client
+            }));
+        }
+        for stream in &mut link.accepted {
+            stream.write_all(&warmup).await.unwrap();
+        }
+        drive(
+            &mut link,
+            |_| readers.iter().all(tokio::task::JoinHandle::is_finished),
+            200,
+        )
+        .await;
+        clients = Vec::with_capacity(count);
+        for reader in readers {
+            clients.push(reader.await.unwrap());
+        }
+        while link.step() {}
+    }
+    tokio::time::advance(Duration::from_millis(30)).await;
+    while link.step() {}
+    (link, clients, expected_ports)
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn fair_egress_round_robins_eight_cubic_flows_within_and_across_polls() {
+    for in_place in [false, true] {
+        // Part 1: unlimited GSO egress (`58,944` B payload = `58,996` B frames under signed DRR
+        // `Q = 65,536`): Round 1 starts at `d = +65,536` and emits 2 frames/flow (`d = -52,456`),
+        // then Round 2 (`d = +13,080`) pays back the overspend with 1 frame/flow `[F0..F7]`.
+        let (mut link, clients, expected_ports) = setup_ramped_cubic_flows(8, 256 * 1024).await;
+        for stream in &mut link.accepted {
+            stream.write_all(&[0x5au8; 250_000]).await.unwrap();
+        }
+        let mut recorder = FrameRecorder {
+            segment_limit: 58_944,
+            max_segments: Some(48),
+            in_place,
+            ..FrameRecorder::default()
+        };
+        link.server.poll(&mut recorder);
+        assert!(
+            recorder.dst_ports.len() >= 24,
+            "expected at least 2 full signed-DRR rounds (24 frames) across 8 flows, got {}",
+            recorder.dst_ports.len()
+        );
+        let round1_expected: Vec<u16> = expected_ports.iter().flat_map(|&p| [p, p]).collect();
+        assert_eq!(
+            recorder.dst_ports.get(0..16),
+            Some(round1_expected.as_slice()),
+            "round 1 must emit 2 frames per flow [F0,F0..F7,F7] (in_place={in_place})"
+        );
+        assert_eq!(
+            recorder.dst_ports.get(16..24),
+            Some(expected_ports.as_slice()),
+            "round 2 must pay back overspend with 1 frame per flow [F0..F7] (in_place={in_place})"
+        );
+        if in_place {
+            assert_eq!(
+                recorder.placed,
+                recorder.dst_ports.len(),
+                "FairEgress must preserve zero-copy send_in_place on multi-flow GSO"
+            );
+        }
+
+        // Part 2: capped GSO egress (3 frames per burst with empty passes in between) preserves
+        // signed DRR deficit + `turn_credited` across `poll()` boundaries without double-crediting.
+        let (mut capped_link, capped_clients, _) = setup_ramped_cubic_flows(8, 256 * 1024).await;
+        for stream in &mut capped_link.accepted {
+            stream.write_all(&[0xa5u8; 250_000]).await.unwrap();
+        }
+        let mut capped = FrameRecorder {
+            limit: Some(0),
+            segment_limit: 58_944,
+            max_segments: Some(48),
+            in_place,
+            ..FrameRecorder::default()
+        };
+        let mut counts = std::collections::HashMap::<u16, usize>::new();
+        for &port in &expected_ports {
+            counts.insert(port, 0);
+        }
+        for step in 0..16usize {
+            let prev = capped.dst_ports.len();
+            if step % 2 == 0 {
+                capped.limit = Some(prev + 3);
+            } else {
+                capped.limit = Some(prev);
+            }
+            capped_link.server.poll(&mut capped);
+            if let Some(new_frames) = capped.dst_ports.get(prev..) {
+                for &port in new_frames {
+                    *counts.entry(port).or_default() += 1;
+                }
+            }
+            let min = counts.values().copied().min().unwrap_or(0);
+            let max = counts.values().copied().max().unwrap_or(0);
+            assert!(
+                max - min <= 2,
+                "cross-poll skew exceeded 2 frames mid-round at step {step}: {counts:?}"
+            );
+        }
+        // After 8 active 3-frame bursts = 24 frames (exact 2 full DRR rounds across 8 flows):
+        // every flow has received 3 frames with zero skew and no flow was starved.
+        assert_eq!(capped.dst_ports.len(), 24);
+        for &port in &expected_ports {
+            assert_eq!(
+                counts.get(&port).copied(),
+                Some(3),
+                "expected exact 3 frames per flow after 24 capped frames (in_place={in_place}): {counts:?}"
+            );
+        }
+        assert!(capped_link.server.has_blocked());
+        drop(clients);
+        drop(capped_clients);
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn fair_egress_byte_quantum_shares_turn_between_retransmit_and_gso_frame() {
+    for in_place in [false, true] {
+        let (mut link, mut clients, expected_ports) = setup_ramped_cubic_flows(2, 256 * 1024).await;
+        let p0 = *expected_ports.first().unwrap();
+        let p1 = *expected_ports.get(1).unwrap();
+
+        // Induce one lost single-MSS segment on flow 0 with enough SACKed segments so PRR leaves
+        // room for a full GSO frame immediately after the small retransmit in the same turn.
+        link.accepted
+            .first_mut()
+            .unwrap()
+            .write_all(&[0x77u8; 90_000])
+            .await
+            .unwrap();
+        link.server.poll(&mut link.to_client);
+        let segs = std::mem::take(&mut link.to_client.packets);
+        assert!(segs.len() >= 40, "expected >= 40 segments for PRR headroom");
+        // Drop seg[0] and deliver the remaining segments one by one so client emits SACK dup-ACKs.
+        let mut dup_acks = Vec::new();
+        for pkt in segs.iter().skip(1) {
+            link.deliver(false, pkt);
+            link.client.poll(&mut link.to_server);
+            dup_acks.append(&mut link.to_server.packets);
+        }
+        assert!(dup_acks.len() >= 3);
+        for ack in &dup_acks {
+            link.deliver(true, ack);
+        }
+
+        // Now queue 200 KiB on BOTH flows so flow 0 owes 1 small retransmit (~1,500 B) plus GSO
+        // data while flow 1 owes full ~59 KiB GSO frames.
+        for stream in &mut link.accepted {
+            stream.write_all(&[0x99u8; 200_000]).await.unwrap();
+        }
+        let mut recorder = FrameRecorder {
+            segment_limit: 58_944,
+            max_segments: Some(48),
+            in_place,
+            ..FrameRecorder::default()
+        };
+        link.server.poll(&mut recorder);
+        // Under signed DRR (`FAIR_QUANTUM_BYTES = 65,536`), flow 0's small retransmit (~1.5 KiB)
+        // does NOT forfeit its GSO data turn: flow 0 emits BOTH the small retransmit AND its GSO
+        // data in turn 1, then yields to flow 1 as soon as `deficit <= 0`.
+        assert!(
+            recorder.dst_ports.len() >= 3,
+            "expected >= 3 frames, got {:?}",
+            recorder.dst_ports
+        );
+        assert_eq!(recorder.dst_ports.first(), Some(&p0));
+        assert_eq!(
+            recorder.dst_ports.get(1),
+            Some(&p0),
+            "small retransmit on flow 0 must NOT forfeit its GSO data frame in the same turn (in_place={in_place}, lens={:?})",
+            recorder.frame_lens
+        );
+        assert!(
+            *recorder.frame_lens.first().unwrap() < 2_048,
+            "frame 0 should be small single-MSS retransmit"
+        );
+        assert!(
+            *recorder.frame_lens.get(1).unwrap() > 10_000,
+            "frame 1 should be a GSO data frame"
+        );
+        let first_p1 = recorder
+            .dst_ports
+            .iter()
+            .position(|&port| port == p1)
+            .expect("flow 0 must yield to flow 1 once its signed DRR deficit hits <= 0");
+        let first_turn_bytes: usize = recorder
+            .frame_lens
+            .get(..first_p1)
+            .unwrap()
+            .iter()
+            .copied()
+            .sum();
+        assert!(
+            (65_536..65_536 + 59_072).contains(&first_turn_bytes),
+            "flow 0 turn 1 bytes {first_turn_bytes} outside signed DRR envelope [Q, Q + F_max)"
+        );
+        drop(clients.pop());
+        drop(clients);
+    }
+}
+
+#[derive(Default)]
+struct GsoSplitRecorder {
+    frames: Vec<(u16, usize)>,
+    packets: Vec<Vec<u8>>,
+    limit: Option<usize>,
+    segment_limit: usize,
+    max_segments: Option<usize>,
+    in_place: bool,
+    placed: usize,
+}
+
+impl Egress for GsoSplitRecorder {
+    fn send(&mut self, build: &mut dyn FnMut(&mut [u8]) -> Option<usize>) -> bool {
+        if self.limit.is_some_and(|limit| self.frames.len() >= limit) {
+            return false;
+        }
+        let mut buf = vec![0u8; 2048];
+        let Some(n) = build(&mut buf) else {
+            return true;
+        };
+        buf.truncate(n);
+        if self.in_place {
+            buf = complete(buf);
+        }
+        if let Ok(Parsed::Packet(view)) = parse_packet(&buf)
+            && let Ok(seg) = parse_tcp(view.l4)
+        {
+            self.frames.push((seg.dst_port, buf.len()));
+        }
+        self.packets.push(buf);
+        true
+    }
+
+    fn checksum(&self) -> L4Checksum {
+        if self.in_place {
+            L4Checksum::Pseudo
+        } else {
+            L4Checksum::Full
+        }
+    }
+
+    fn segment_limit(&self) -> usize {
+        self.segment_limit
+    }
+
+    fn max_segments(&self) -> usize {
+        self.max_segments.unwrap_or(usize::MAX)
+    }
+
+    fn send_segmented(
+        &mut self,
+        segment: u16,
+        build: &mut dyn FnMut(&mut [u8]) -> Option<usize>,
+    ) -> bool {
+        if self.limit.is_some_and(|limit| self.frames.len() >= limit) {
+            return false;
+        }
+        let mut buf = vec![0u8; 65_535];
+        let Some(n) = build(&mut buf) else {
+            return true;
+        };
+        if let Some(frame) = buf.get(..n) {
+            if let Ok(Parsed::Packet(view)) = parse_packet(frame)
+                && let Ok(seg) = parse_tcp(view.l4)
+            {
+                self.frames.push((seg.dst_port, frame.len()));
+            }
+            self.packets.extend(segments(frame, usize::from(segment)));
+        }
+        true
+    }
+
+    fn send_in_place(&mut self, segment: u16, head: &[u8], payload: &[IoSlice<'_>]) -> bool {
+        if !self.in_place || self.limit.is_some_and(|limit| self.frames.len() >= limit) {
+            return false;
+        }
+        self.placed += 1;
+        let mut frame = head.to_vec();
+        for slice in payload {
+            frame.extend_from_slice(slice);
+        }
+        if let Some(dst_port) = crate::wire::be16(head, crate::wire::IPV4_HEADER + 2) {
+            self.frames.push((dst_port, frame.len()));
+        }
+        if segment > 0 {
+            self.packets.extend(segments(&frame, usize::from(segment)));
+        } else {
+            self.packets.push(complete(frame));
+        }
+        true
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn fair_egress_signed_drr_bounds_heterogeneous_1192_vs_1193_mss_across_rounds() {
+    fn deliver_packet(stack: &mut TcpStack, pkt: &[u8], reply: &mut Wire) {
+        if let Ok(Parsed::Packet(view)) = parse_packet(pkt) {
+            stack.input(view.src, view.dst, view.l4, reply, |_, _| Admit::Accept(1));
+        }
+    }
+
+    for in_place in [false, true] {
+        // Exact Codex Pass 5 counterexample:
+        // Server MTU 1,280 (Tailscale), IPv4 + TS (52 B header), GSO 58,944 B / 48 segs,
+        // competing peer MSS 1,192 (`56,692 B` frames) vs 1,193 (`56,740 B` frames).
+        let server_addr: SocketAddr = "10.0.0.1:80".parse().unwrap();
+        let addr_a: SocketAddr = "10.0.0.2:41000".parse().unwrap();
+        let addr_b: SocketAddr = "10.0.0.2:41001".parse().unwrap();
+
+        let mut server = TcpStack::new(StackConfig {
+            tcp: crate::TcpConfig {
+                mtu: 1_280,
+                ..crate::TcpConfig::default()
+            },
+            ..StackConfig::default()
+        });
+        let mut client_a = TcpStack::new(StackConfig {
+            tcp: crate::TcpConfig {
+                mtu: 1_192 + 40,
+                ..crate::TcpConfig::default()
+            },
+            ..StackConfig::default()
+        });
+        let mut client_b = TcpStack::new(StackConfig {
+            tcp: crate::TcpConfig {
+                mtu: 1_193 + 40,
+                ..crate::TcpConfig::default()
+            },
+            ..StackConfig::default()
+        });
+
+        let mut stream_ca = client_a
+            .connect(addr_a, server_addr, Congestion::Cubic)
+            .unwrap();
+        let mut stream_cb = client_b
+            .connect(addr_b, server_addr, Congestion::Cubic)
+            .unwrap();
+
+        let mut to_server = Wire::default();
+        let mut to_clients = Wire::default();
+        let mut accepted = Vec::new();
+        for _ in 0..16usize {
+            client_a.poll(&mut to_server);
+            client_b.poll(&mut to_server);
+            for pkt in to_server.packets.drain(..) {
+                deliver_packet(&mut server, &pkt, &mut to_clients);
+            }
+            while let Some(acc) = server.take_accepted() {
+                accepted.push(acc.stream);
+            }
+            server.poll(&mut to_clients);
+            for pkt in to_clients.packets.drain(..) {
+                if let Ok(Parsed::Packet(view)) = parse_packet(&pkt)
+                    && let Ok(seg) = parse_tcp(view.l4)
+                {
+                    if seg.dst_port == addr_a.port() {
+                        deliver_packet(&mut client_a, &pkt, &mut to_server);
+                    } else {
+                        deliver_packet(&mut client_b, &pkt, &mut to_server);
+                    }
+                }
+            }
+            tokio::task::yield_now().await;
+            if accepted.len() == 2 && to_server.packets.is_empty() && to_clients.packets.is_empty()
+            {
+                break;
+            }
+        }
+        assert_eq!(accepted.len(), 2);
+        let mut server_b = accepted.pop().unwrap();
+        let mut server_a = accepted.pop().unwrap();
+
+        // Warm up cwnd and DRS receive windows so both flows emit full 48-segment GSO frames
+        // continuously throughout Parts A and B.
+        for _ in 0..4usize {
+            tokio::time::advance(Duration::from_millis(5)).await;
+            let chunk = vec![0x22u8; 320 * 1024];
+            let ra = tokio::spawn(async move {
+                let mut got = vec![0u8; 320 * 1024];
+                stream_ca.read_exact(&mut got).await.unwrap();
+                stream_ca
+            });
+            let rb = tokio::spawn(async move {
+                let mut got = vec![0u8; 320 * 1024];
+                stream_cb.read_exact(&mut got).await.unwrap();
+                stream_cb
+            });
+            server_a.write_all(&chunk).await.unwrap();
+            server_b.write_all(&chunk).await.unwrap();
+            let mut gso_warm = GsoSplitRecorder {
+                segment_limit: 58_944,
+                max_segments: Some(48),
+                in_place,
+                ..GsoSplitRecorder::default()
+            };
+            for _ in 0..400usize {
+                let mut moved = false;
+                server.poll(&mut gso_warm);
+                if !gso_warm.packets.is_empty() {
+                    moved = true;
+                    for pkt in gso_warm.packets.drain(..) {
+                        if let Ok(Parsed::Packet(view)) = parse_packet(&pkt)
+                            && let Ok(seg) = parse_tcp(view.l4)
+                        {
+                            if seg.dst_port == addr_a.port() {
+                                deliver_packet(&mut client_a, &pkt, &mut to_server);
+                            } else {
+                                deliver_packet(&mut client_b, &pkt, &mut to_server);
+                            }
+                        }
+                    }
+                }
+                tokio::task::yield_now().await;
+                client_a.poll(&mut to_server);
+                client_b.poll(&mut to_server);
+                if !to_server.packets.is_empty() {
+                    moved = true;
+                    for pkt in to_server.packets.drain(..) {
+                        deliver_packet(&mut server, &pkt, &mut to_clients);
+                    }
+                }
+                if ra.is_finished() && rb.is_finished() {
+                    break;
+                }
+                if !moved {
+                    tokio::time::advance(Duration::from_millis(30)).await;
+                }
+            }
+            assert!(
+                ra.is_finished() && rb.is_finished(),
+                "warmup round failed to complete"
+            );
+            stream_ca = ra.await.unwrap();
+            stream_cb = rb.await.unwrap();
+            tokio::time::advance(Duration::from_millis(30)).await;
+            client_a.poll(&mut to_server);
+            client_b.poll(&mut to_server);
+            for pkt in to_server.packets.drain(..) {
+                deliver_packet(&mut server, &pkt, &mut to_clients);
+            }
+            server.poll(&mut to_clients);
+            to_clients.packets.clear();
+        }
+
+        // Part A: 20+ continuous DRR rounds under open egress. Writers run as tasks so they keep
+        // refilling past `UNSENT_LIMIT` (512 KiB); verify exact 56,692 B vs 56,740 B GSO frames,
+        // `|cum_A - cum_B| < 59,072` after EVERY completed round `r = 1..=20`, and ratio ~1.00.
+        let part_a_bytes = 1_500_000usize;
+        let ra_a = tokio::spawn(async move {
+            let mut got = vec![0u8; part_a_bytes];
+            stream_ca.read_exact(&mut got).await.unwrap();
+            stream_ca
+        });
+        let rb_a = tokio::spawn(async move {
+            let mut got = vec![0u8; part_a_bytes];
+            stream_cb.read_exact(&mut got).await.unwrap();
+            stream_cb
+        });
+        let wa_a = tokio::spawn(async move {
+            server_a
+                .write_all(&vec![0x41u8; part_a_bytes])
+                .await
+                .unwrap();
+            server_a
+        });
+        let wb_a = tokio::spawn(async move {
+            server_b
+                .write_all(&vec![0x42u8; part_a_bytes])
+                .await
+                .unwrap();
+            server_b
+        });
+        tokio::task::yield_now().await;
+
+        let mut rec_a = GsoSplitRecorder {
+            segment_limit: 58_944,
+            max_segments: Some(48),
+            in_place,
+            ..GsoSplitRecorder::default()
+        };
+        for _ in 0..400usize {
+            let mut moved = false;
+            server.poll(&mut rec_a);
+            if !rec_a.packets.is_empty() {
+                moved = true;
+                for pkt in rec_a.packets.drain(..) {
+                    if let Ok(Parsed::Packet(view)) = parse_packet(&pkt)
+                        && let Ok(seg) = parse_tcp(view.l4)
+                    {
+                        if seg.dst_port == addr_a.port() {
+                            deliver_packet(&mut client_a, &pkt, &mut to_server);
+                        } else {
+                            deliver_packet(&mut client_b, &pkt, &mut to_server);
+                        }
+                    }
+                }
+            }
+            tokio::task::yield_now().await;
+            client_a.poll(&mut to_server);
+            client_b.poll(&mut to_server);
+            if !to_server.packets.is_empty() {
+                moved = true;
+                for pkt in to_server.packets.drain(..) {
+                    deliver_packet(&mut server, &pkt, &mut to_clients);
+                }
+            }
+            tokio::task::yield_now().await;
+            if ra_a.is_finished() && rb_a.is_finished() && wa_a.is_finished() && wb_a.is_finished()
+            {
+                break;
+            }
+            if !moved {
+                tokio::time::advance(Duration::from_millis(30)).await;
+            }
+        }
+        assert!(
+            ra_a.is_finished() && rb_a.is_finished() && wa_a.is_finished() && wb_a.is_finished(),
+            "Part A failed to complete"
+        );
+        stream_ca = ra_a.await.unwrap();
+        stream_cb = rb_a.await.unwrap();
+        server_a = wa_a.await.unwrap();
+        server_b = wb_a.await.unwrap();
+        tokio::time::advance(Duration::from_millis(30)).await;
+        client_a.poll(&mut to_server);
+        client_b.poll(&mut to_server);
+        for pkt in to_server.packets.drain(..) {
+            deliver_packet(&mut server, &pkt, &mut to_clients);
+        }
+        server.poll(&mut to_clients);
+        to_clients.packets.clear();
+
+        assert!(
+            rec_a
+                .frames
+                .iter()
+                .any(|&(p, n)| p == addr_a.port() && n == 56_692),
+            "expected MSS 1,192 flow A to emit exact 56,692 B GSO frames (in_place={in_place})"
+        );
+        assert!(
+            rec_a
+                .frames
+                .iter()
+                .any(|&(p, n)| p == addr_b.port() && n == 56_740),
+            "expected MSS 1,193 flow B to emit exact 56,740 B GSO frames (in_place={in_place})"
+        );
+        let mut turns: Vec<(u16, u64)> = Vec::new();
+        for &(port, len) in &rec_a.frames {
+            if let Some(last) = turns.last_mut().filter(|(p, _)| *p == port) {
+                last.1 += len as u64;
+            } else {
+                turns.push((port, len as u64));
+            }
+        }
+        assert!(
+            turns.len() >= 40,
+            "expected >= 20 completed rounds (40 alternating turns), got {} turns (in_place={in_place})",
+            turns.len()
+        );
+        let mut cum_a = 0u64;
+        let mut cum_b = 0u64;
+        for round in 0..20usize {
+            let &(p0, b0) = turns.get(2 * round).unwrap();
+            let &(p1, b1) = turns.get(2 * round + 1).unwrap();
+            assert_ne!(p0, p1, "round {round} must alternate between both flows");
+            if p0 == addr_a.port() {
+                cum_a += b0;
+                cum_b += b1;
+            } else {
+                cum_b += b0;
+                cum_a += b1;
+            }
+            assert!(
+                cum_a.abs_diff(cum_b) < 59_072,
+                "round {} cumulative skew {} exceeded F_max=59,072 (A={cum_a}, B={cum_b}, in_place={in_place})",
+                round + 1,
+                cum_a.abs_diff(cum_b)
+            );
+        }
+        let ratio_a = cum_a as f64 / cum_b as f64;
+        assert!(
+            (0.99..=1.01).contains(&ratio_a),
+            "20-round ratio {ratio_a:.4} outside [0.99, 1.01] (A={cum_a}, B={cum_b}, in_place={in_place})"
+        );
+        if in_place {
+            assert!(rec_a.placed >= 40);
+        }
+
+        // Part B: 20+ rounds under capped egress (3 frames/poll) alternating with empty polls
+        // (0 frames/poll) while both flows remain continuously backlogged.
+        let part_b_bytes = 1_600_000usize;
+        let ra_b = tokio::spawn(async move {
+            let mut got = vec![0u8; part_b_bytes];
+            stream_ca.read_exact(&mut got).await.unwrap();
+            stream_ca
+        });
+        let rb_b = tokio::spawn(async move {
+            let mut got = vec![0u8; part_b_bytes];
+            stream_cb.read_exact(&mut got).await.unwrap();
+            stream_cb
+        });
+        let wa_b = tokio::spawn(async move {
+            server_a
+                .write_all(&vec![0x51u8; part_b_bytes])
+                .await
+                .unwrap();
+            server_a
+        });
+        let wb_b = tokio::spawn(async move {
+            server_b
+                .write_all(&vec![0x52u8; part_b_bytes])
+                .await
+                .unwrap();
+            server_b
+        });
+        tokio::task::yield_now().await;
+
+        let mut rec_b = GsoSplitRecorder {
+            limit: Some(0),
+            segment_limit: 58_944,
+            max_segments: Some(48),
+            in_place,
+            ..GsoSplitRecorder::default()
+        };
+        let mut sent_a = 0u64;
+        let mut sent_b = 0u64;
+        let target_20_rounds = 20u64 * 65_536;
+        let mut step = 0usize;
+        while sent_a < target_20_rounds || sent_b < target_20_rounds {
+            let prev = rec_b.frames.len();
+            if step.is_multiple_of(2) {
+                rec_b.limit = Some(prev + 3);
+            } else {
+                rec_b.limit = Some(prev);
+            }
+            server.poll(&mut rec_b);
+            if step % 2 == 1 {
+                assert_eq!(rec_b.frames.len(), prev, "empty poll must emit 0 frames");
+            }
+            if let Some(new_frames) = rec_b.frames.get(prev..) {
+                for &(port, len) in new_frames {
+                    if port == addr_a.port() {
+                        sent_a += len as u64;
+                    } else if port == addr_b.port() {
+                        sent_b += len as u64;
+                    }
+                }
+            }
+            assert!(
+                sent_a.abs_diff(sent_b) < 65_536 + 59_072,
+                "capped mid-round skew {} exceeded Q + F_max at step {step} (A={sent_a}, B={sent_b}, in_place={in_place})",
+                sent_a.abs_diff(sent_b)
+            );
+            for pkt in rec_b.packets.drain(..) {
+                if let Ok(Parsed::Packet(view)) = parse_packet(&pkt)
+                    && let Ok(seg) = parse_tcp(view.l4)
+                {
+                    if seg.dst_port == addr_a.port() {
+                        deliver_packet(&mut client_a, &pkt, &mut to_server);
+                    } else {
+                        deliver_packet(&mut client_b, &pkt, &mut to_server);
+                    }
+                }
+            }
+            tokio::task::yield_now().await;
+            client_a.poll(&mut to_server);
+            client_b.poll(&mut to_server);
+            for pkt in to_server.packets.drain(..) {
+                deliver_packet(&mut server, &pkt, &mut to_clients);
+            }
+            tokio::task::yield_now().await;
+            step += 1;
+            assert!(step < 400, "capped 20-round loop stalled");
+        }
+        assert!(
+            sent_a.abs_diff(sent_b) < 59_072,
+            "capped 20-round skew {} exceeded F_max=59,072 (A={sent_a}, B={sent_b}, in_place={in_place})",
+            sent_a.abs_diff(sent_b)
+        );
+        let ratio_b = sent_a as f64 / sent_b as f64;
+        assert!(
+            (0.99..=1.01).contains(&ratio_b),
+            "capped 20-round ratio {ratio_b:.4} outside [0.99, 1.01] (A={sent_a}, B={sent_b}, in_place={in_place})"
+        );
+        if in_place {
+            assert!(rec_b.placed >= 40);
+        }
+        drop(ra_b);
+        drop(rb_b);
+        drop(wa_b);
+        drop(wb_b);
+    }
+}
+
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn single_flow_output_bypasses_fair_egress_quantum_and_preserves_in_place() {
+    for in_place in [false, true] {
+        let mut link = Link::new(0, 0);
+        let (client_addr, server_addr) = addrs();
+        let _client = link
+            .client
+            .connect(client_addr, server_addr, Congestion::Cubic)
+            .unwrap();
+        drive(&mut link, |l| l.accepted.len() == 1, 10).await;
+        let mut server = link.accepted.pop().unwrap();
+        while link.step() {}
+
+        server.write_all(&[0x3cu8; 20_000]).await.unwrap();
+        let mut recorder = FrameRecorder {
+            segment_limit: if in_place { 4096 } else { 0 },
+            max_segments: Some(48),
+            in_place,
+            ..FrameRecorder::default()
+        };
+        link.server.poll(&mut recorder);
+        assert!(
+            recorder.dst_ports.len() >= 3,
+            "single backlogged flow must emit multiple frames directly in one poll, got {}",
+            recorder.dst_ports.len()
+        );
+        assert!(
+            !link.server.has_blocked(),
+            "single flow with open egress must complete in one poll without blocking"
+        );
+        if in_place {
+            assert_eq!(recorder.placed, recorder.dst_ports.len());
+        }
+    }
+}

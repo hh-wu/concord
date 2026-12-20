@@ -425,4 +425,97 @@ mod tests {
         assert_eq!(bytes(&batch), [("", 6, 0)]);
         assert_eq!(batch.entries[0].node, "");
     }
+
+    #[tokio::test]
+    async fn single_uncollected_interval_with_40000_distinct_keys_preserves_all_identities_and_totals()
+     {
+        use std::collections::HashMap;
+
+        let (table, tasks) = setup();
+        let store = UsageStore::default();
+        // Start recording without collecting again until all 40,000 keys are recorded.
+        assert_eq!(take(&store, &table, &tasks).id, 0);
+
+        let initial_keys = 40_000usize;
+        let mut expected: HashMap<(String, String, String, bool), (u64, u64)> =
+            HashMap::with_capacity(initial_keys + 100);
+        for i in 0..initial_keys {
+            let host = format!("h{i}.example.com");
+            let node = if i % 2 == 0 { "HK" } else { "JP" };
+            let app = if i % 3 == 0 { "browser" } else { "sync" };
+            let direct = i % 5 == 0;
+            let mut rec = record(&host, node);
+            // Build per-key distinct metadata (app, host, node, direct) cleanly.
+            let mut meta = rec.meta.clone();
+            meta.process = app.into();
+            rec = Arc::new(ConnRecord::new(
+                meta,
+                Box::new([Arc::from(node)]),
+                Box::new([Arc::from("")]),
+                Arc::from("Match"),
+                Arc::from(""),
+                direct,
+                0,
+            ));
+            let reg = table.prepare(rec, 0);
+            let up = (i as u64 % 97) + 1;
+            let down = (i as u64 % 53) + 10;
+            reg.tracked().uploaded(up);
+            reg.tracked().downloaded(down);
+            drop(reg);
+            expected.insert(
+                (app.to_string(), host, node.to_string(), direct),
+                (up, down),
+            );
+        }
+
+        // Drain via realistic bounded wire room (64 KiB per batch) while interleaving 100 new
+        // arrivals mid-drain to prove finite snapshot / FIFO non-starvation and 0 fallback loss.
+        let wire_room = 64 * 1024usize;
+        let mut collected: HashMap<(String, String, String, bool), (u64, u64)> =
+            HashMap::with_capacity(initial_keys + 100);
+        let mut batches = 0usize;
+        let mut injected = false;
+        let mut observed_slot = None;
+        loop {
+            let batch = store.take(&table, &tasks, wire_room, &Names).unwrap();
+            if batch.id == 0 {
+                break;
+            }
+            batches += 1;
+            for entry in &batch.entries {
+                assert!(
+                    !entry.host.is_empty() && !entry.app.is_empty() && !entry.node.is_empty(),
+                    "40,000 keys must never spill into anonymous fallback buckets: {entry:?}"
+                );
+                let slot = *observed_slot.get_or_insert(entry.slot);
+                assert_eq!(entry.slot, slot);
+                let agg = collected
+                    .entry((
+                        entry.app.clone(),
+                        entry.host.clone(),
+                        entry.node.clone(),
+                        entry.direct,
+                    ))
+                    .or_default();
+                agg.0 += entry.up;
+                agg.1 += entry.down;
+            }
+            store.ack(batch.id);
+            if !injected && batches == 2 {
+                injected = true;
+                for extra in 0..100usize {
+                    let host = format!("live-{extra}.example.org");
+                    let reg = table.prepare(record(&host, "SG"), 0);
+                    reg.tracked().uploaded(7);
+                    reg.tracked().downloaded(11);
+                    drop(reg);
+                    expected.insert(("app".to_string(), host, "SG".to_string(), false), (7, 11));
+                }
+            }
+        }
+        assert!(batches > 1, "expected multi-batch wire draining");
+        assert_eq!(collected.len(), initial_keys + 100);
+        assert_eq!(collected, expected);
+    }
 }

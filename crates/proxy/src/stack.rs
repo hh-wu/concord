@@ -1,36 +1,42 @@
 //! The user-space IP stack a tunnel runs its connections on. What is `pub` here is what a crate
 //! that joins a network builds its own tunnel from; the rest serves the outbounds in this crate.
 
+mod conn;
 mod direct;
 pub mod dns;
 mod egress;
 mod inbound;
 mod session;
 mod stream;
+pub(crate) use conn::Active;
+pub use conn::{TcpConn, UdpPort};
 use direct::{Direct, RxSource};
 pub use direct::{DirectRx, RxReturn};
-use egress::TxState;
-pub use egress::{GSO_MAX_SEGMENTS, OUTBOUND_QUEUE, Outbound, StackRecv, TAILSCALE_MTU};
+pub use egress::{
+    GSO_MAX_SEGMENTS, OUTBOUND_QUEUE, Outbound, StackRecv, TAILSCALE_MTU, trim_pools,
+};
+#[cfg(any(test, feature = "testing"))]
+#[doc(hidden)]
+pub use egress::{PacketPoolHandle, registered_packet_pool};
+use egress::{PacketPools, TxState};
 pub use inbound::Retired;
 pub use session::{SessionTunnel, StackSession};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Wake, Waker};
 use std::time::Duration;
 pub use stream::IpStream;
 
-use concord_common::waiters::{Ticket, Waiters, send_future};
-use concord_common::{Stream, Tasks};
+use concord_common::Tasks;
+use concord_common::waiters::Waiters;
 use concord_netstack::frag::Reassembler;
 use concord_netstack::wire::{IpView, L4Kind, Parsed, build_echo_reply, parse_packet, parse_udp};
-use concord_netstack::{Admit, Egress, Gather, NetReadHalf, NetWriteHalf, TcpConfig, TcpStack};
+use concord_netstack::{Admit, Egress, Gather, TcpConfig, TcpStack};
 use gotatun::packet::{Ip, Packet};
 use gotatun::tun::{IpSend, MtuWatcher};
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::time::{Instant, sleep_until};
 use tokio_util::sync::CancellationToken;
@@ -231,25 +237,50 @@ impl Inner {
         while let Some(front) = self.tx.queue.front() {
             let units = front.units();
             if self.tx.gso {
-                let queued = channel_units.load(Ordering::Acquire);
-                if queued > 0 && queued + units > OUTBOUND_QUEUE {
+                // Lean 4 `egress_conc_reserve_before_send_inv`: atomically reserve `units` BEFORE
+                // publishing `packet` to `out` so a concurrent consumer can never underflow
+                // `channel_units`.
+                let mut reserved = false;
+                let mut queued = channel_units.load(Ordering::Acquire);
+                while queued == 0 || queued.saturating_add(units) <= OUTBOUND_QUEUE {
+                    match channel_units.compare_exchange_weak(
+                        queued,
+                        queued + units,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            reserved = true;
+                            break;
+                        }
+                        Err(actual) => queued = actual,
+                    }
+                }
+                if !reserved {
                     break;
                 }
             }
             let Some(packet) = self.tx.pop() else {
+                if self.tx.gso {
+                    channel_units.fetch_sub(units, Ordering::AcqRel);
+                }
                 break;
             };
             match out.try_send(packet) {
-                Ok(()) => {
-                    if self.tx.gso {
-                        channel_units.fetch_add(units, Ordering::Release);
-                    }
-                }
+                Ok(()) => {}
                 Err(mpsc::error::TrySendError::Full(packet)) => {
+                    if self.tx.gso {
+                        channel_units.fetch_sub(units, Ordering::AcqRel);
+                    }
                     self.tx.push_front(packet);
                     break;
                 }
-                Err(mpsc::error::TrySendError::Closed(_)) => break,
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    if self.tx.gso {
+                        channel_units.fetch_sub(units, Ordering::AcqRel);
+                    }
+                    break;
+                }
             }
         }
         if self.tx.has_room() {
@@ -372,7 +403,7 @@ impl Stack {
             verify_tcp_checksum: true,
             ..concord_netstack::StackConfig::default()
         });
-        let gso_pool = Arc::new(Mutex::new(Vec::new()));
+        let pools = PacketPools::new_shared();
         let tx_space = Arc::new(Notify::new());
         let channel_units = Arc::new(AtomicUsize::new(0));
         let (rx_return_tx, rx_return) = oneshot::channel();
@@ -403,7 +434,7 @@ impl Stack {
                 v6: config.addrs.iter().copied().find(IpAddr::is_ipv6),
                 rx: VecDeque::new(),
                 direct,
-                tx: TxState::new(gso_pool.clone(), config.mtu, config.gso),
+                tx: TxState::new(pools.clone(), config.mtu, config.gso),
                 next_port: rand::random_range(EPHEMERAL_START..=EPHEMERAL_END),
                 send_wakers: Waiters::default(),
             }),
@@ -426,7 +457,7 @@ impl Stack {
             send: StackSend { tx: to_stack },
             recv: StackRecv {
                 rx: from_stack,
-                gso_pool,
+                pools,
                 channel_units,
                 tx_space,
                 gso: config.gso,
@@ -661,130 +692,5 @@ async fn drive_loop(
                 }
             } => {}
         }
-    }
-}
-
-pub struct TcpConn {
-    stream: NetStream,
-    active: Active,
-}
-
-/// Keeps the stack's count of live connections.
-pub(crate) struct Active(Arc<Stack>);
-
-impl Drop for Active {
-    fn drop(&mut self) {
-        self.0.active.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-impl TcpConn {
-    pub(crate) fn into_split(self) -> (NetReadHalf, NetWriteHalf, Active) {
-        let (read, write) = self.stream.into_split();
-        (read, write, self.active)
-    }
-
-    pub fn poll_established(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.stream.poll_established(cx)
-    }
-}
-
-impl AsyncRead for TcpConn {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for TcpConn {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        data: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.stream).poll_write(cx, data)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
-    }
-}
-
-impl Stream for TcpConn {
-    concord_common::stream_policy!(stream;
-        forward: direct;
-        default: into_split, read_requirements, write_requirements, poll_read_buffer, poll_write_buffer,
-            tcp, peer_addr, needs_handshake, into_tcp);
-}
-
-pub struct UdpPort {
-    stack: Arc<Stack>,
-    port: u16,
-}
-
-impl UdpPort {
-    pub(crate) fn close(&self) {
-        let mut inner = lock(&self.stack.inner);
-        if let Some(mut slot) = inner.udp.remove(&self.port)
-            && let Some(waker) = slot.waker.take()
-        {
-            waker.wake();
-        }
-        inner.send_wakers.wake_all();
-    }
-
-    pub(crate) async fn send_to(&self, data: &[u8], dst: SocketAddr) -> io::Result<()> {
-        send_future(move |cx, ticket| self.poll_send_with(cx, ticket, data, dst)).await
-    }
-
-    fn poll_send_with(
-        &self,
-        cx: &mut Context<'_>,
-        ticket: Option<&mut Ticket>,
-        data: &[u8],
-        dst: SocketAddr,
-    ) -> Poll<io::Result<()>> {
-        let port = self.port;
-        let src = |inner: &Inner| Ok(SocketAddr::new(inner.local_for(dst.ip())?, port));
-        self.stack.poll_send_udp(cx, ticket, data, src, dst)
-    }
-
-    pub(crate) fn poll_recv_from(
-        &self,
-        cx: &mut Context<'_>,
-        buf: &mut [u8],
-    ) -> Poll<io::Result<(usize, SocketAddr)>> {
-        let mut inner = lock(&self.stack.inner);
-        inner.live()?;
-        let Some(slot) = inner.udp.get_mut(&self.port) else {
-            return Poll::Ready(Err(io::Error::from(io::ErrorKind::NotConnected)));
-        };
-        let Some((from, data)) = slot.queue.pop_front() else {
-            slot.waker = Some(cx.waker().clone());
-            return Poll::Pending;
-        };
-        slot.queued_bytes -= datagram_cost(&data);
-        let Some(dst) = buf.get_mut(..data.len()) else {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "datagram larger than the buffer",
-            )));
-        };
-        dst.copy_from_slice(&data);
-        Poll::Ready(Ok((data.len(), from)))
-    }
-}
-
-impl Drop for UdpPort {
-    fn drop(&mut self) {
-        lock(&self.stack.inner).udp.remove(&self.port);
-        self.stack.active.fetch_sub(1, Ordering::Relaxed);
     }
 }

@@ -3,6 +3,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use concord_common::Tasks;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 
 use super::session::ClientSession;
@@ -15,6 +16,7 @@ pub(super) struct Pool {
     all: Mutex<Live>,
     pub(super) disable_reuse: bool,
     min_idle: usize,
+    wake: Arc<Notify>,
     cleaner: Mutex<Option<JoinHandle<()>>>,
     pub(super) tasks: Tasks,
 }
@@ -41,6 +43,7 @@ impl Pool {
             all: Mutex::new(Live::default()),
             disable_reuse,
             min_idle,
+            wake: Arc::new(Notify::new()),
             cleaner: Mutex::new(None),
             tasks,
         })
@@ -94,9 +97,17 @@ impl Pool {
     }
 
     pub(super) fn return_idle(&self, seq: u64) {
-        let mut all = lock(&self.all);
-        if let Some(session) = all.sessions.get(&seq).filter(|s| !s.is_closed()).cloned() {
-            all.idle.push((session, Instant::now()));
+        let inserted = {
+            let mut all = lock(&self.all);
+            if let Some(session) = all.sessions.get(&seq).filter(|s| !s.is_closed()).cloned() {
+                all.idle.push((session, Instant::now()));
+                true
+            } else {
+                false
+            }
+        };
+        if inserted {
+            self.wake.notify_one();
         }
     }
 
@@ -126,9 +137,24 @@ impl Pool {
         if cleaner.is_some() {
             return;
         }
+        let wake = Arc::clone(&self.wake);
         let pool = Arc::downgrade(self);
         *cleaner = Some(self.tasks.spawn(async move {
             loop {
+                let notified = wake.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                let empty = {
+                    let Some(pool) = pool.upgrade() else {
+                        return;
+                    };
+                    lock(&pool.all).idle.is_empty()
+                };
+                if empty {
+                    // Event-driven park: 0 timer wakeups while no idle sessions exist.
+                    notified.await;
+                    continue;
+                }
                 tokio::time::sleep(interval).await;
                 let Some(pool) = pool.upgrade() else {
                     return;
@@ -248,5 +274,32 @@ mod tests {
         );
         assert!(lock(&pool.all).sessions.is_empty());
         assert!(pool.take_idle().is_none());
+    }
+
+    #[tokio::test]
+    async fn cleaner_parks_when_empty_and_wakes_on_return_idle() {
+        let pool = Pool::new(false, 0, crate::testing::test_tasks());
+        pool.start_cleaner(Duration::from_millis(20), Duration::from_millis(10));
+        tokio::task::yield_now().await;
+
+        let padding = Arc::new(ArcSwap::from_pointee(Padding::default_scheme()));
+        let (near, _far) = tokio::io::duplex(4096);
+        let session = Session::start(Box::new(near), 1, &pool, padding, "");
+        assert!(pool.register(session.clone(), pool.ticket()));
+        pool.return_idle(session.client_seq());
+        assert_eq!(pool.idle_count(), 1);
+
+        let cleaned = tokio::time::timeout(Duration::from_secs(1), async {
+            while !session.is_closed() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert!(
+            cleaned,
+            "cleaner should wake on return_idle and expire idle session"
+        );
+        assert_eq!(pool.idle_count(), 0);
     }
 }

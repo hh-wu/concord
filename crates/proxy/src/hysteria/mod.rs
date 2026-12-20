@@ -6,7 +6,7 @@ mod wire;
 mod tests;
 
 use std::io;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -29,11 +29,14 @@ use self::wire::{client_hello, client_request, read_server_hello, read_server_re
 use crate::ctx::{BuildCtx, BuildError};
 use crate::node::Egress;
 use crate::quic::{LinkTransport, QuicLink, node_crypto};
-use crate::session_slot::SessionSlot;
-use crate::util::{parse_bps, parse_ports};
+use crate::session_slot::{Lease, SessionSlot};
+use crate::util::{lock, parse_bps, parse_ports};
 
 const QUIC_STREAM_WINDOW: u64 = 6 * 1024 * 1024;
 const KEEP_ALIVE: Duration = Duration::from_secs(10);
+/// Close idle Hysteria v1 QUIC transport after 60s with 0 active streams/UDP sessions
+/// (Lean 4 `idle_reaping_overnight_dominance`).
+const IDLE_REAP: Duration = Duration::from_secs(60);
 const PROTOCOL_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_HOP_SECS: u64 = 10;
 /// A hysteria 1 server sizes its datagrams by the advertised
@@ -67,7 +70,7 @@ struct Hysteria {
     up: u64,
     down: u64,
     fast_open: bool,
-    current: SessionSlot<Hy1Conn>,
+    current: Arc<SessionSlot<Hy1Conn>>,
 }
 
 impl Hysteria {
@@ -113,9 +116,9 @@ impl Hysteria {
         }))
     }
 
-    async fn offer(&self, cx: &DialCx<'_>) -> io::Result<Arc<Hy1Conn>> {
+    async fn offer(&self, cx: &DialCx<'_>) -> io::Result<Lease<Hy1Conn>> {
         self.current
-            .offer(
+            .offer_leased(
                 cx,
                 Hy1Conn::alive,
                 async |cx| self.establish(cx).await,
@@ -130,17 +133,27 @@ impl Hysteria {
         udp: bool,
         host: &str,
         port: u16,
-    ) -> io::Result<(Arc<Hy1Conn>, QuicStream)> {
+    ) -> io::Result<(Lease<Hy1Conn>, QuicStream)> {
+        let active = Mutex::new(None);
         let (conn, send, recv) = crate::quic::open_bi(
             &self.current,
             cx,
-            || self.offer(cx),
+            || async {
+                drop(lock(&active).take());
+                let leased = self.offer(cx).await?;
+                let conn = leased.conn().clone();
+                *lock(&active) = Some(leased);
+                Ok(conn)
+            },
             |conn| &conn.shared.quic.conn,
         )
         .await?;
-        let mut stream = QuicStream::new(send, recv, Box::new(conn.clone()));
+        let lease = lock(&active)
+            .take()
+            .unwrap_or_else(|| Lease::untracked(conn));
+        let mut stream = QuicStream::new(send, recv, Box::new(lease.clone()));
         stream.write_all(&client_request(udp, host, port)?).await?;
-        Ok((conn, stream))
+        Ok((lease, stream))
     }
 }
 
@@ -189,7 +202,7 @@ impl Outbound for Hysteria {
             conn.shared.hub.clone(),
             response.session,
             stream,
-            conn,
+            Arc::new(conn),
             &self.link.tasks,
         )))
     }
@@ -327,6 +340,10 @@ pub(crate) fn build(
         hop,
         tasks: ctx.tasks.clone(),
     };
+    let current =
+        SessionSlot::with_idle_reaper(IDLE_REAP, link.tasks.clone(), |conn: Arc<Hy1Conn>| {
+            conn.close();
+        });
     Ok(Arc::new(Hysteria {
         info: link
             .egress
@@ -336,6 +353,6 @@ pub(crate) fn build(
         up,
         down,
         fast_open: opts.fast_open,
-        current: SessionSlot::default(),
+        current,
     }))
 }

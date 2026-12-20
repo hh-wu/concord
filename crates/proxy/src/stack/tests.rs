@@ -3,8 +3,10 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::AtomicBool;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
+use concord_common::Stream;
 use concord_netstack::wire::{
     FLAG_ACK, FLAG_SYN, L4Checksum, PROTO_ICMP, PROTO_ICMPV6, TcpHeader, TcpOptions, emit_ip,
     emit_tcp, finish, parse_ip, parse_tcp, pseudo_header, sum_bytes,
@@ -61,7 +63,7 @@ fn tcp_packet_with_options(
     options: &TcpOptions,
     payload: &[u8],
 ) -> Packet {
-    let mut raw = vec![0u8; 80 + payload.len()];
+    let mut raw = vec![0u8; 100 + payload.len()];
     let header = TcpHeader {
         src,
         dst,
@@ -521,9 +523,10 @@ async fn small_mss_gso_frames_stay_within_batch_segment_limit() {
     .unwrap();
     let _conn = writer.await.unwrap();
     assert!(gso_frames > 0, "expected segmented frames under MSS=100");
-    assert!(
-        (64..=super::GSO_MAX_SEGMENTS).contains(&max_segs),
-        "expected cwnd to reach multi-segment GSO capped at GSO_MAX_SEGMENTS, got max_segs={max_segs}"
+    assert_eq!(
+        max_segs,
+        super::GSO_MAX_SEGMENTS,
+        "expected cwnd to reach multi-segment GSO capped at GSO_MAX_SEGMENTS=48, got max_segs={max_segs}"
     );
     assert_eq!(received, expected);
 }
@@ -717,21 +720,21 @@ async fn small_payload_gso_frames_are_charged_by_buffer_capacity() {
     }
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    // Each 64 KiB GSO buffer charges ceil(65535/1280) = 52 MTU units, so 30 small 3-segment GSO
-    // frames cannot all enter the outbound channel (max floor(1024/52) = 19 frames, ~1.19 MiB) or
-    // Inner.tx (max 5 frames, ~320 KiB), capping total queued GSO frames at <= 24 (~1.5 MiB).
+    // With right-sized tiered GSO pools, each 300 B 3-segment micro-GSO frame uses a <= 2 KiB
+    // backing buffer and charges ceil(cap/1280) = 2 MTU units (instead of 52), so all 30 frames
+    // fit in ~60 KiB of pinned heap without falsely stalling the outbound queue.
     let ch_units = wired.stack.channel_units.load(Ordering::Acquire);
     let (tx_frames, tx_units) = {
         let inner = lock(&wired.stack.inner);
         (inner.tx.queue.len(), inner.tx.units)
     };
     assert!(
-        (52..=OUTBOUND_QUEUE).contains(&ch_units),
-        "channel_units {ch_units} should reflect full 64 KiB buffer capacity up to {OUTBOUND_QUEUE}"
+        (30..=OUTBOUND_QUEUE).contains(&ch_units),
+        "channel_units {ch_units} should reflect right-sized 2 KiB buffer capacities up to {OUTBOUND_QUEUE}"
     );
-    assert!(
-        tx_frames <= 5,
-        "Inner.tx held {tx_frames} GSO frames ({tx_units} units), exceeding 5-frame (~320 KiB) cap"
+    assert_eq!(
+        tx_frames, 0,
+        "Inner.tx held {tx_frames} micro-GSO frames ({tx_units} units) despite ample 1024-unit budget"
     );
     let mut in_channel = Vec::new();
     tokio::time::timeout(
@@ -741,12 +744,588 @@ async fn small_payload_gso_frames_are_charged_by_buffer_capacity() {
     .await
     .unwrap()
     .unwrap();
-    let gso_in_channel = in_channel.iter().filter(|f| f.gso_size > 0).count();
-    assert!(
-        (1..=19).contains(&gso_in_channel),
-        "outbound channel held {gso_in_channel} small-payload GSO frames, expected 1..=19 (~1.19 MiB cap)"
-    );
+    let mut gso_in_channel = 0usize;
+    let mut expected_units = 0usize;
+    for frame in &mut in_channel {
+        let cap = frame.packet.buf_mut().capacity();
+        if frame.gso_size > 0 {
+            gso_in_channel += 1;
+            assert!(
+                cap <= 2 * 1024,
+                "300 B micro-GSO frame should use <= 2 KiB tier, got {cap}"
+            );
+        }
+        expected_units += cap.div_ceil(1280);
+    }
+    assert_eq!(gso_in_channel, 30);
+    assert_eq!(ch_units, expected_units);
+    recv.recycle_gso(&mut in_channel);
     wired.driver.stop();
+}
+
+#[tokio::test]
+async fn gso_frames_with_open_cwnd_hit_exact_dual_cliff_ceiling_and_capacity_bound() {
+    let wired = Stack::start(
+        &StackConfig {
+            addrs: vec![ADDR.into()],
+            mtu: 1280,
+            gso: true,
+        },
+        &crate::testing::test_tasks(),
+    );
+    let (mut send, mut recv) = (wired.send, wired.recv);
+    let peer: SocketAddr = "100.64.0.9:11000".parse().unwrap();
+    let mut conn = wired
+        .stack
+        .connect_tcp(peer, Congestion::default())
+        .unwrap();
+    let mut out = Vec::new();
+    let (local, syn_seq) = loop {
+        out.clear();
+        recv.recv_many_gso(&mut out, 8).await.unwrap();
+        if let Some(found) = out.iter().find_map(|frame| {
+            let ip = parse_ip(&frame.packet).ok()?;
+            let seg = parse_tcp(ip.l4).ok()?;
+            (seg.has(FLAG_SYN) && ip.dst == peer.ip() && seg.dst_port == peer.port())
+                .then_some((SocketAddr::new(ip.src, seg.src_port), seg.seq))
+        }) {
+            break found;
+        }
+    };
+    let peer_seq = 80_000u32;
+    let syn_ack_opts = TcpOptions {
+        mss: Some(1228),
+        window_scale: Some(8),
+        ..TcpOptions::default()
+    };
+    send.send(
+        tcp_packet_with_options(
+            peer,
+            local,
+            peer_seq,
+            syn_seq.wrapping_add(1),
+            FLAG_SYN | FLAG_ACK,
+            &syn_ack_opts,
+            &[],
+        )
+        .try_into_ip()
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    std::future::poll_fn(|cx| conn.poll_established(cx))
+        .await
+        .unwrap();
+
+    // Stream 512 KiB and ACK every received span so slow start opens cwnd well past 58,944 B.
+    let total_payload = 512 * 1024usize;
+    let writer = tokio::spawn(async move {
+        let data = vec![0x5au8; total_payload];
+        conn.write_all(&data).await.unwrap();
+        conn
+    });
+    let mut acked = syn_seq.wrapping_add(1);
+    let target_end = acked.wrapping_add(total_payload as u32);
+    let mut max_gso_payload = 0usize;
+    let mut max_gso_segs = 0usize;
+    let mut full_cliff_frames = 0usize;
+    let mut batch = Vec::new();
+    while acked != target_end {
+        batch.clear();
+        tokio::time::timeout(Duration::from_secs(2), recv.recv_many_gso(&mut batch, 32))
+            .await
+            .unwrap()
+            .unwrap();
+        for frame in &batch {
+            let ip = parse_ip(&frame.packet).unwrap();
+            let seg = parse_tcp(ip.l4).unwrap();
+            if !seg.payload.is_empty() {
+                if frame.gso_size > 0 {
+                    let segs = seg.payload.len().div_ceil(usize::from(frame.gso_size));
+                    // Lean 4 `dual_cliff_tcp_send_floor_theorem`: <= 58,944 B and <= 48 segments.
+                    assert!(
+                        seg.payload.len() <= 58_944,
+                        "GSO payload {} exceeded Dual-Cliff cap 58,944",
+                        seg.payload.len()
+                    );
+                    assert!(
+                        segs <= 48,
+                        "GSO segment count {segs} exceeded Dual-Cliff <= 48 cap"
+                    );
+                    max_gso_payload = max_gso_payload.max(seg.payload.len());
+                    max_gso_segs = max_gso_segs.max(segs);
+                    if seg.payload.len() == 58_944 {
+                        full_cliff_frames += 1;
+                    }
+                }
+                let end = seg.seq.wrapping_add(seg.payload.len() as u32);
+                if (end.wrapping_sub(acked) as i32) > 0 {
+                    acked = end;
+                }
+            }
+        }
+        recv.recycle_gso(&mut batch);
+        send.send(
+            tcp_packet_with_options(
+                peer,
+                local,
+                peer_seq.wrapping_add(1),
+                acked,
+                FLAG_ACK,
+                &TcpOptions::default(),
+                &[],
+            )
+            .try_into_ip()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    }
+    let _conn = writer.await.unwrap();
+    assert_eq!(
+        max_gso_payload, 58_944,
+        "open-cwnd sender must actually reach the exact Dual-Cliff 58,944 B boundary"
+    );
+    assert_eq!(max_gso_segs, 48);
+    assert!(full_cliff_frames >= 1);
+    wired.driver.stop();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gso_channel_units_pre_send_reservation_never_underflows_under_concurrent_drain() {
+    let wired = Stack::start(
+        &StackConfig {
+            addrs: vec![ADDR.into()],
+            mtu: 1280,
+            gso: true,
+        },
+        &crate::testing::test_tasks(),
+    );
+    let (mut send, mut recv) = (wired.send, wired.recv);
+    let stack = wired.stack.clone();
+    let syn_ack_opts = TcpOptions {
+        mss: Some(1228),
+        window_scale: Some(8),
+        ..TcpOptions::default()
+    };
+    let mut flows = Vec::new();
+    for i in 0..8u16 {
+        let peer: SocketAddr = format!("100.64.0.10:{}", 12_000 + i).parse().unwrap();
+        let mut conn = stack.connect_tcp(peer, Congestion::default()).unwrap();
+        let mut out = Vec::new();
+        let (local, syn_seq) = loop {
+            out.clear();
+            recv.recv_many_gso(&mut out, 8).await.unwrap();
+            if let Some(found) = out.iter().find_map(|frame| {
+                let ip = parse_ip(&frame.packet).ok()?;
+                let seg = parse_tcp(ip.l4).ok()?;
+                (seg.has(FLAG_SYN) && ip.dst == peer.ip() && seg.dst_port == peer.port())
+                    .then_some((SocketAddr::new(ip.src, seg.src_port), seg.seq))
+            }) {
+                break found;
+            }
+        };
+        send.send(
+            tcp_packet_with_options(
+                peer,
+                local,
+                90_000 + u32::from(i) * 100,
+                syn_seq.wrapping_add(1),
+                FLAG_SYN | FLAG_ACK,
+                &syn_ack_opts,
+                &[],
+            )
+            .try_into_ip()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        std::future::poll_fn(|cx| conn.poll_established(cx))
+            .await
+            .unwrap();
+        flows.push(conn);
+    }
+
+    // Race concurrent drain against rapid multi-flow GSO sends; Lean 4
+    // `egress_conc_reserve_before_send_inv` guarantees `channel_units` never underflows.
+    let units_ref = stack.channel_units.clone();
+    let consumer = tokio::spawn(async move {
+        let mut batch = Vec::new();
+        let mut seen = 0usize;
+        while tokio::time::timeout(
+            Duration::from_millis(100),
+            recv.recv_many_gso(&mut batch, 16),
+        )
+        .await
+        .is_ok_and(|r| r.is_ok())
+        {
+            let cur = units_ref.load(Ordering::Acquire);
+            assert!(
+                cur <= OUTBOUND_QUEUE,
+                "channel_units underflowed or exceeded exact OUTBOUND_QUEUE bound: {cur}"
+            );
+            seen += batch.len();
+            recv.recycle_gso(&mut batch);
+        }
+        seen
+    });
+
+    let chunk = vec![0x77u8; 32 * 1024];
+    for _ in 0..4 {
+        for conn in &mut flows {
+            conn.write_all(&chunk).await.unwrap();
+        }
+        tokio::task::yield_now().await;
+    }
+    let seen = consumer.await.unwrap();
+    assert!(seen > 0);
+    assert_eq!(stack.channel_units.load(Ordering::Acquire), 0);
+    wired.driver.stop();
+}
+
+#[test]
+fn packet_pools_trim_all_and_pressure_gate_drop_retained_bytes_to_zero() {
+    use concord_common::pressure::{MemoryPressure, PressurePublisher};
+
+    let pools = super::egress::PacketPools::new_shared();
+    for cap in [2 * 1024usize, 8 * 1024, 59_072] {
+        let mut pkt = Packet::default();
+        pkt.buf_mut().reserve(cap);
+        lock(&pools).put(pkt);
+    }
+    assert!(
+        lock(&pools).retained_bytes() >= 2 * 1024 + 8 * 1024 + 59_072,
+        "all three tiers should hold recycled buffers before trim"
+    );
+
+    // `trim_pools()` drops cached free-list backing bytes to 0.
+    super::trim_pools();
+    assert_eq!(lock(&pools).retained_bytes(), 0);
+
+    // Under memory pressure, put() must immediately release buffers instead of pooling them.
+    let publisher = PressurePublisher::new();
+    publisher.set(MemoryPressure::Warning);
+    let mut pkt = Packet::default();
+    pkt.buf_mut().reserve(59_072);
+    lock(&pools).put(pkt);
+    assert_eq!(
+        lock(&pools).retained_bytes(),
+        0,
+        "PacketPools::put must not retain buffers under memory pressure"
+    );
+    drop(publisher);
+
+    // Oversized buffers (> GSO_FRAME_CAP = 59,072 B) must never be retained in large_gso.
+    let mut oversized = Packet::default();
+    oversized.buf_mut().reserve(59_072 + 4096);
+    assert!(oversized.buf_mut().capacity() > 59_072);
+    lock(&pools).put(oversized);
+    assert_eq!(
+        lock(&pools).retained_bytes(),
+        0,
+        "PacketPools::put must drop buffers exceeding GSO_FRAME_CAP"
+    );
+}
+
+#[test]
+fn plain_packets_in_gso_mode_charge_buffer_capacity_and_drain_rollbacks_are_exact() {
+    let pools = super::egress::PacketPools::new_shared();
+    let mut tx = super::egress::TxState::new(pools, TAILSCALE_MTU, true);
+    {
+        let mut out = tx.out();
+        assert!(out.send(&mut |buf| {
+            buf[..40].fill(0x55);
+            Some(40)
+        }));
+    }
+    let plain = tx.queue.front_mut().unwrap();
+    assert_eq!(plain.gso_size, 0);
+    let cap = plain.packet.buf_mut().capacity();
+    assert_eq!(
+        plain.units(),
+        cap.div_ceil(TAILSCALE_MTU),
+        "plain packets in GSO-accounted mode must satisfy capacity(p) <= units(p) * mtu"
+    );
+    assert!(cap <= plain.units() * TAILSCALE_MTU);
+
+    // Direct Inner::drain exact reservation + Full / Closed rollback verification.
+    let mut inner = Inner {
+        tcp: TcpStack::new(concord_netstack::StackConfig::default()),
+        udp: HashMap::new(),
+        listeners: HashMap::new(),
+        inbound: inbound::Admitted::default(),
+        fragments: Reassembler::default(),
+        v4: Some(ADDR.into()),
+        v6: None,
+        rx: VecDeque::new(),
+        direct: None,
+        tx,
+        next_port: EPHEMERAL_START,
+        send_wakers: Waiters::default(),
+    };
+    let units = inner.tx.queue.front().unwrap().units();
+    let channel_units = AtomicUsize::new(0);
+
+    // 1. Pre-send reservation succeeds when channel has capacity.
+    let (tx_ch, mut rx_ch) = mpsc::channel(1);
+    inner.drain(&tx_ch, &channel_units);
+    assert_eq!(inner.tx.queue.len(), 0);
+    assert_eq!(channel_units.load(Ordering::Acquire), units);
+
+    // 2. Full channel rolls back channel_units cleanly and restores frame to front of Inner.tx.
+    let mut pkt2 = Packet::default();
+    pkt2.buf_mut().reserve(2048);
+    inner.tx.push_front(Outbound::for_test(pkt2, 0, 2));
+    inner.drain(&tx_ch, &channel_units);
+    assert_eq!(
+        channel_units.load(Ordering::Acquire),
+        units,
+        "TrySendError::Full must roll back pre-send channel_units reservation"
+    );
+    assert_eq!(
+        inner.tx.queue.len(),
+        1,
+        "TrySendError::Full must push the frame back to the front of Inner.tx"
+    );
+
+    // 3. Closed channel rolls back channel_units cleanly to its pre-call value.
+    let _first = rx_ch.try_recv().unwrap();
+    drop(rx_ch);
+    channel_units.store(0, Ordering::Release);
+    inner.drain(&tx_ch, &channel_units);
+    assert_eq!(
+        channel_units.load(Ordering::Acquire),
+        0,
+        "TrySendError::Closed must roll back pre-send channel_units reservation"
+    );
+}
+
+#[tokio::test]
+async fn gso_max_segments_48_caps_ipv6_ts_sack_and_reduced_mss_across_mtus() {
+    use std::net::Ipv6Addr;
+
+    struct GsoCase {
+        local_ip: IpAddr,
+        peer: SocketAddr,
+        mtu: usize,
+        peer_mss: Option<u16>,
+        with_ts_sack: bool,
+        inject_sack: bool,
+        expected_max_segs: usize,
+    }
+
+    // 1. IPv6 + Timestamps + 3 SACK blocks at MTU 1280 (room = 1180) and reduced MSS 536,
+    //    plus MTU 1408 (IPv4, IPv6+TS, IPv6+TS+3 SACK) and MTU 1420 (all <= GSO_MAX_SEGMENTS=48).
+    let cases = [
+        GsoCase {
+            local_ip: IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1)),
+            peer: "[fd7a:115c:a1e0::2]:14001".parse().unwrap(),
+            mtu: 1280,
+            peer_mss: Some(1220),
+            with_ts_sack: true,
+            inject_sack: true,
+            expected_max_segs: 48,
+        },
+        GsoCase {
+            local_ip: IpAddr::V4(ADDR),
+            peer: "100.64.0.15:14002".parse().unwrap(),
+            mtu: 1280,
+            peer_mss: Some(536),
+            with_ts_sack: true,
+            inject_sack: false,
+            expected_max_segs: 48,
+        },
+        GsoCase {
+            local_ip: IpAddr::V4(ADDR),
+            peer: "100.64.0.15:14003".parse().unwrap(),
+            mtu: 1408,
+            peer_mss: Some(1368),
+            with_ts_sack: false,
+            inject_sack: false,
+            expected_max_segs: 43,
+        },
+        GsoCase {
+            local_ip: IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1)),
+            peer: "[fd7a:115c:a1e0::2]:14005".parse().unwrap(),
+            mtu: 1408,
+            peer_mss: Some(1348),
+            with_ts_sack: true,
+            inject_sack: false,
+            expected_max_segs: 44,
+        },
+        GsoCase {
+            local_ip: IpAddr::V6(Ipv6Addr::new(0xfd7a, 0x115c, 0xa1e0, 0, 0, 0, 0, 1)),
+            peer: "[fd7a:115c:a1e0::2]:14006".parse().unwrap(),
+            mtu: 1408,
+            peer_mss: Some(1348),
+            with_ts_sack: true,
+            inject_sack: true,
+            expected_max_segs: 45,
+        },
+        GsoCase {
+            local_ip: IpAddr::V4(ADDR),
+            peer: "100.64.0.15:14004".parse().unwrap(),
+            mtu: 1420,
+            peer_mss: Some(1380),
+            with_ts_sack: false,
+            inject_sack: false,
+            expected_max_segs: 42,
+        },
+    ];
+
+    for GsoCase {
+        local_ip,
+        peer,
+        mtu,
+        peer_mss,
+        with_ts_sack,
+        inject_sack,
+        expected_max_segs,
+    } in cases
+    {
+        let wired = Stack::start(
+            &StackConfig {
+                addrs: vec![local_ip],
+                mtu,
+                gso: true,
+            },
+            &crate::testing::test_tasks(),
+        );
+        let (mut send, mut recv) = (wired.send, wired.recv);
+        let mut conn = wired
+            .stack
+            .connect_tcp(peer, Congestion::default())
+            .unwrap();
+        let mut out = Vec::new();
+        let (local, syn_seq) = loop {
+            out.clear();
+            recv.recv_many_gso(&mut out, 8).await.unwrap();
+            if let Some(found) = out.iter().find_map(|frame| {
+                let ip = parse_ip(&frame.packet).ok()?;
+                let seg = parse_tcp(ip.l4).ok()?;
+                (seg.has(FLAG_SYN) && ip.dst == peer.ip() && seg.dst_port == peer.port())
+                    .then_some((SocketAddr::new(ip.src, seg.src_port), seg.seq))
+            }) {
+                break found;
+            }
+        };
+        let peer_seq = 95_000u32;
+        let syn_ack_opts = TcpOptions {
+            mss: peer_mss,
+            window_scale: Some(8),
+            sack_permitted: with_ts_sack,
+            timestamp: with_ts_sack.then_some((100, 0)),
+            ..TcpOptions::default()
+        };
+        send.send(
+            tcp_packet_with_options(
+                peer,
+                local,
+                peer_seq,
+                syn_seq.wrapping_add(1),
+                FLAG_SYN | FLAG_ACK,
+                &syn_ack_opts,
+                &[],
+            )
+            .try_into_ip()
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        std::future::poll_fn(|cx| conn.poll_established(cx))
+            .await
+            .unwrap();
+
+        // Inject 3 out-of-order segments on the IPv6+TS+SACK case so outbound TCP options carry
+        // Timestamps + 3 SACK blocks (36 B options -> room = 1280 - 40 - 20 - 40 = 1180 B).
+        if inject_sack {
+            for gap in [10u32, 30, 50] {
+                send.send(
+                    tcp_packet_with_options(
+                        peer,
+                        local,
+                        peer_seq.wrapping_add(gap),
+                        syn_seq.wrapping_add(1),
+                        FLAG_ACK,
+                        &TcpOptions {
+                            timestamp: Some((101, 0)),
+                            ..TcpOptions::default()
+                        },
+                        &[0xaa; 8],
+                    )
+                    .try_into_ip()
+                    .unwrap(),
+                )
+                .await
+                .unwrap();
+            }
+        }
+
+        let total = 256 * 1024usize;
+        let writer = tokio::spawn(async move {
+            let data = vec![0x6du8; total];
+            conn.write_all(&data).await.unwrap();
+            conn
+        });
+        let mut acked = syn_seq.wrapping_add(1);
+        let target = acked.wrapping_add(total as u32);
+        let mut max_segs = 0usize;
+        let mut batch = Vec::new();
+        while acked != target {
+            batch.clear();
+            tokio::time::timeout(Duration::from_secs(2), recv.recv_many_gso(&mut batch, 32))
+                .await
+                .unwrap()
+                .unwrap();
+            for frame in &batch {
+                let ip = parse_ip(&frame.packet).unwrap();
+                let seg = parse_tcp(ip.l4).unwrap();
+                if !seg.payload.is_empty() {
+                    if frame.gso_size > 0 {
+                        let segs = seg.payload.len().div_ceil(usize::from(frame.gso_size));
+                        assert!(
+                            segs <= super::GSO_MAX_SEGMENTS,
+                            "mtu={mtu} mss={peer_mss:?} emitted {segs} > GSO_MAX_SEGMENTS (48)"
+                        );
+                        assert!(
+                            segs <= expected_max_segs,
+                            "mtu={mtu} mss={peer_mss:?} emitted {segs} > expected {expected_max_segs}"
+                        );
+                        max_segs = max_segs.max(segs);
+                    }
+                    let end = seg.seq.wrapping_add(seg.payload.len() as u32);
+                    if (end.wrapping_sub(acked) as i32) > 0 {
+                        acked = end;
+                    }
+                }
+            }
+            recv.recycle_gso(&mut batch);
+            send.send(
+                tcp_packet_with_options(
+                    peer,
+                    local,
+                    peer_seq.wrapping_add(1),
+                    acked,
+                    FLAG_ACK,
+                    &TcpOptions {
+                        timestamp: with_ts_sack.then_some((102, 0)),
+                        ..TcpOptions::default()
+                    },
+                    &[],
+                )
+                .try_into_ip()
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        }
+        let _conn = writer.await.unwrap();
+        assert_eq!(
+            max_segs, expected_max_segs,
+            "mtu={mtu} mss={peer_mss:?} should reach exact max_segs={expected_max_segs}"
+        );
+        wired.driver.stop();
+    }
 }
 
 struct CountingRx {

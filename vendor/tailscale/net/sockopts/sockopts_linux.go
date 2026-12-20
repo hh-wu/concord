@@ -7,6 +7,7 @@ package sockopts
 
 import (
 	"net"
+	"runtime"
 	"syscall"
 
 	"github.com/sagernet/tailscale/types/nettype"
@@ -36,6 +37,13 @@ func SetReusePort(c syscall.RawConn) error {
 //
 // If pconn is not a [*net.UDPConn], then SetBufferSize is no-op.
 func SetBufferSize(pconn nettype.PacketConn, direction BufferDirection, size int) (errForce error, errPortable error) {
+	if runtime.GOOS == "android" {
+		// Android apps never hold CAP_NET_ADMIN. Calling SO_*BUFFORCE always
+		// fails with EPERM, triggers SELinux net_admin AVC audit logs, and
+		// causes callers to log misleading warnings. Fall straight through to
+		// portable Set{Read,Write}Buffer.
+		return nil, portableSetBufferSize(pconn, direction, size)
+	}
 	opt := syscall.SO_RCVBUFFORCE
 	if direction == WriteDirection {
 		opt = syscall.SO_SNDBUFFORCE

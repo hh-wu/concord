@@ -1,4 +1,9 @@
+mod checksum;
+
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+use checksum::l4_checksum;
+pub use checksum::{L4Checksum, finish, fold, pseudo_header, sum_bytes};
 
 pub const IPV4_HEADER: usize = 20;
 pub const IPV6_HEADER: usize = 40;
@@ -50,69 +55,6 @@ pub(crate) fn put16(out: &mut [u8], at: usize, value: u16) -> Option<()> {
 
 pub(crate) fn put32(out: &mut [u8], at: usize, value: u32) -> Option<()> {
     put(out, at, &value.to_be_bytes())
-}
-
-/// The one's-complement sum of `data` added to `sum`, not yet folded.
-pub fn sum_bytes(mut sum: u64, data: &[u8]) -> u64 {
-    let (chunks, rest) = data.as_chunks::<8>();
-    for chunk in chunks {
-        let (added, carry) = sum.overflowing_add(u64::from_be_bytes(*chunk));
-        sum = added + u64::from(carry);
-    }
-    let mut tail = [0u8; 8];
-    if let Some(head) = tail.get_mut(..rest.len()) {
-        head.copy_from_slice(rest);
-    }
-    let (added, carry) = sum.overflowing_add(u64::from_be_bytes(tail));
-    added + u64::from(carry)
-}
-
-pub fn fold(mut sum: u64) -> u16 {
-    while sum >> 16 != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    sum as u16
-}
-
-pub fn finish(sum: u64) -> u16 {
-    !fold(sum)
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum L4Checksum {
-    #[default]
-    Full,
-    /// Only the pseudo-header sum, which a device with checksum offload completes.
-    Pseudo,
-}
-
-fn l4_checksum(mode: L4Checksum, pseudo: u64, l4: &[u8]) -> u16 {
-    match mode {
-        L4Checksum::Full => finish(sum_bytes(pseudo, l4)),
-        L4Checksum::Pseudo => fold(pseudo),
-    }
-}
-
-pub fn pseudo_header(src: IpAddr, dst: IpAddr, proto: u8, len: usize) -> u64 {
-    let mut sum = 0;
-    match (src, dst) {
-        (IpAddr::V4(s), IpAddr::V4(d)) => {
-            sum = sum_bytes(sum, &s.octets());
-            sum = sum_bytes(sum, &d.octets());
-        }
-        (s, d) => {
-            sum = sum_bytes(sum, &v6(s).octets());
-            sum = sum_bytes(sum, &v6(d).octets());
-        }
-    }
-    sum + u64::from(proto) + len as u64
-}
-
-fn v6(addr: IpAddr) -> Ipv6Addr {
-    match addr {
-        IpAddr::V6(addr) => addr,
-        IpAddr::V4(addr) => addr.to_ipv6_mapped(),
-    }
 }
 
 /// A received IP packet with fixed-size headers resolved.
@@ -1071,5 +1013,70 @@ mod tests {
         let packet = udp_packet("8.8.8.8:53", "10.0.0.2:5000", &[1; 100]);
         assert_eq!(fragment_count(&packet, 1500), Some(1));
         assert_eq!(fragment_count(&packet, 24), None);
+    }
+
+    #[test]
+    fn four_lane_sum_bytes_matches_scalar_reference_across_edges_and_alignments() {
+        fn scalar_sum(mut sum: u64, data: &[u8]) -> u64 {
+            let (chunks, rest) = data.as_chunks::<8>();
+            for chunk in chunks {
+                let (added, carry) = sum.overflowing_add(u64::from_be_bytes(*chunk));
+                sum = added + u64::from(carry);
+            }
+            let mut tail = [0u8; 8];
+            if let Some(head) = tail.get_mut(..rest.len()) {
+                head.copy_from_slice(rest);
+            }
+            let (added, carry) = sum.overflowing_add(u64::from_be_bytes(tail));
+            added + u64::from(carry)
+        }
+
+        let buf: Vec<u8> = (0..4096)
+            .map(|i| ((i * 131 + 17) ^ (i >> 3)) as u8)
+            .collect();
+        for offset in 0..16 {
+            for len in 0..=129 {
+                let slice = &buf[offset..offset + len];
+                for seed in [0u64, 1, 0xffff, 0x1_2345, u64::MAX - 5] {
+                    assert_eq!(
+                        fold(sum_bytes(seed, slice)),
+                        fold(scalar_sum(seed, slice)),
+                        "fold mismatch offset={offset} len={len} seed={seed:#x}"
+                    );
+                    assert_eq!(
+                        finish(sum_bytes(seed, slice)),
+                        finish(scalar_sum(seed, slice)),
+                        "finish mismatch offset={offset} len={len} seed={seed:#x}"
+                    );
+                }
+            }
+        }
+        // Zero, all-0xFF, complementary 0xFFFF sum, odd single bytes, and high-carry 262 KiB block
+        // (hits the 0x1_FFFF -> 0x1_0000 3rd-fold carry edge).
+        let big_ff = vec![0xffu8; 65_536 * 4 + 4];
+        let cases: &[&[u8]] = &[
+            &[],
+            &[0],
+            &[0, 0],
+            &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[0xff],
+            &[0xff, 0xff],
+            &[0x00, 0x01, 0xff, 0xfe],
+            &[0xab],
+            &[0x01, 0x02, 0x03],
+            &big_ff,
+            &buf[..1280],
+            &buf[..1408],
+            &buf[..],
+        ];
+        for case in cases {
+            assert_eq!(fold(sum_bytes(0, case)), fold(scalar_sum(0, case)));
+            assert_eq!(finish(sum_bytes(0, case)), finish(scalar_sum(0, case)));
+        }
+        // Even split across two calls matches single call.
+        for split in [0usize, 2, 16, 128, 1024, 2048] {
+            let two_step = sum_bytes(sum_bytes(0, &buf[..split]), &buf[split..]);
+            assert_eq!(finish(two_step), finish(sum_bytes(0, &buf)));
+        }
     }
 }

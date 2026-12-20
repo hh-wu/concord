@@ -5262,11 +5262,11 @@ impl ClaimRig {
                         true
                     });
                     let (node, bridge) = spawn_stub(start, &tasks, None, Some(dns), Box::new(()));
+                    lock(&bridges).push(bridge.clone());
                     if stack_up {
                         bridge.emit_addrs(r#"{"ipv4":"100.64.0.1"}"#);
                     }
                     bridge.emit_netmap(CLAIMED_NETMAP);
-                    lock(&bridges).push(bridge);
                     Ok(node)
                 })
             })

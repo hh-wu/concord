@@ -252,3 +252,334 @@ async fn watchdog_closes_connections_resets_outbounds_clears_dns_and_drains_pool
     dns_srv.abort();
     fx.engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn host_pressure_level_two_trims_netstack_and_proxy_pools_without_resetting_active_sessions()
+{
+    let _guard = PROCESS_PRESSURE_LOCK.lock().await;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let seen = accepted.clone();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        seen.fetch_add(1, Ordering::SeqCst);
+        let mut greeting = [0; 3];
+        socket.read_exact(&mut greeting).await.unwrap();
+        socket.write_all(&[5, 0]).await.unwrap();
+        let mut head = [0; 5];
+        socket.read_exact(&mut head).await.unwrap();
+        let left = match head[3] {
+            1 => 5,
+            3 => usize::from(head[4]) + 2,
+            4 => 17,
+            kind => panic!("unexpected SOCKS address type {kind}"),
+        };
+        socket.read_exact(&mut vec![0; left]).await.unwrap();
+        socket
+            .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
+            .await
+            .unwrap();
+        let _ = tokio::io::copy(&mut socket, &mut tokio::io::sink()).await;
+    });
+
+    let fx = EngineFixture::new_async().await;
+    fx.setup_yaml(
+        &format!(
+            "mixed-port: 0\nproxies:\n  - name: muxnode\n    type: socks5\n    server: 127.0.0.1\n    port: {port}\n    smux:\n      enabled: true\n      protocol: smux\n      max-streams: 2\nrules:\n  - MATCH,muxnode\n",
+        ),
+        CoreOptions::default(),
+    )
+    .await;
+
+    let runtime = fx.engine.shared.tunnel.runtime().unwrap();
+    let outbound = match runtime.outbounds.node("muxnode").unwrap() {
+        concord_group::Node::Leaf(leaf) => leaf.outbound().clone(),
+        concord_group::Node::Group(_) => panic!("muxnode must be a leaf"),
+    };
+    let env = runtime.outbounds.env();
+    let destination = Address::new("1.2.3.4", 80);
+    let dial = DialCx::new(&env, concord_common::Initiator::Proxy, None);
+
+    let mut stream1 = tokio::time::timeout(PATIENCE, outbound.connect(&dial, &destination))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+    let tun_pool = concord_tun::testing::registered_chunk_pool();
+    let packet_pool = concord_proxy::stack::registered_packet_pool();
+    seed_all_pools(&tun_pool);
+    packet_pool.seed_cached();
+    assert!(packet_pool.retained_bytes() > 0);
+
+    // Host pressure level 2 (Android TRIM_MEMORY_BACKGROUND / warning) must drain both ChunkPool
+    // and PacketPools free-lists to 0 retained bytes while keeping active sessions undisturbed.
+    fx.engine.set_pressure(2);
+    assert_all_pools_drained(&tun_pool);
+    assert_eq!(packet_pool.retained_bytes(), 0);
+
+    // The active multiplexed session must remain open and reusable across set_pressure(2):
+    // stream1 stays writable/open and a second stream reuses the exact same session (accepted == 1).
+    stream1.write_all(b"ping").await.unwrap();
+    stream1.flush().await.unwrap();
+    let mut read_one = Box::pin(stream1.read_u8());
+    assert!(
+        poll_once(&mut read_one).await.is_pending(),
+        "set_pressure(2) must not close an active multiplexed stream"
+    );
+    drop(read_one);
+
+    let mut stream2 = tokio::time::timeout(PATIENCE, outbound.connect(&dial, &destination))
+        .await
+        .unwrap()
+        .unwrap();
+    stream2.write_all(b"pong").await.unwrap();
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "set_pressure(2) must reuse the existing pooled session rather than resetting it"
+    );
+
+    drop(stream2);
+    drop(stream1);
+    fx.engine.shutdown().await;
+    server.abort();
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    reason = "loopback UDP echo server and port reservation in OOM test"
+)]
+#[tokio::test]
+async fn host_pressure_level_two_trims_pools_without_disrupting_live_hysteria2_quic_tcp_and_udp_sessions()
+ {
+    use concord_common::{PacketBuf, PacketSessionExt};
+    use tokio::net::UdpSocket;
+
+    let _guard = PROCESS_PRESSURE_LOCK.lock().await;
+
+    // 1. Loopback TCP and UDP echo targets behind the in-process Hysteria2 server.
+    let tcp_echo_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let tcp_echo_port = tcp_echo_listener.local_addr().unwrap().port();
+    let tcp_echo_srv = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = tcp_echo_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 || sock.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let udp_echo_sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let udp_echo_port = udp_echo_sock.local_addr().unwrap().port();
+    let udp_echo_srv = tokio::spawn(async move {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, peer)) = udp_echo_sock.recv_from(&mut buf).await {
+            let _ = udp_echo_sock.send_to(&buf[..n], peer).await;
+        }
+    });
+
+    // Reserve a free UDP port for the in-process Concord Hysteria2 server listener.
+    let hy2_port = {
+        let probe = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        probe.local_addr().unwrap().port()
+    };
+
+    // 2. Start an in-process Concord Hysteria2 server engine (loopback guard disabled so it can
+    //    reach our loopback TCP/UDP echo servers).
+    let srv_dir = tempfile::tempdir().unwrap();
+    let server_engine = Engine::without_loopback_guard(EngineConfig {
+        android: false,
+        platform: Arc::new(concord_platform::NativePlatform::default()) as Arc<dyn Platform>,
+        sink: Arc::new(QuietSink) as Arc<dyn EventSink>,
+    });
+    server_engine
+        .init_async(srv_dir.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
+    std::fs::write(
+        srv_dir.path().join("config.yaml"),
+        format!(
+            "mixed-port: 0\n\
+             listeners:\n\
+             \x20 - name: hy2-in\n\
+             \x20   type: hysteria2\n\
+             \x20   listen: 127.0.0.1\n\
+             \x20   port: {hy2_port}\n\
+             \x20   users:\n\
+             \x20     alice: secret\n\
+             rules:\n\
+             \x20 - MATCH,DIRECT\n"
+        ),
+    )
+    .unwrap();
+    server_engine
+        .setup(SetupRequest {
+            source: crate::ProfileSource::Working,
+            selected: Default::default(),
+            options: CoreOptions::default(),
+        })
+        .await
+        .unwrap();
+    server_engine.start_listeners().await;
+    assert_eq!(server_engine.faults(), []);
+
+    // 3. Start the client Concord engine configured with a Hysteria2 QUIC outbound (TCP + UDP).
+    let client_fx = EngineFixture::new_async().await;
+    client_fx
+        .setup_yaml(
+            &format!(
+                "mixed-port: 0\n\
+                 proxies:\n\
+                 \x20 - name: hy2node\n\
+                 \x20   type: hysteria2\n\
+                 \x20   server: 127.0.0.1\n\
+                 \x20   port: {hy2_port}\n\
+                 \x20   password: secret\n\
+                 \x20   sni: localhost\n\
+                 \x20   skip-cert-verify: true\n\
+                 \x20   udp: true\n\
+                 rules:\n\
+                 \x20 - MATCH,hy2node\n"
+            ),
+            CoreOptions::default(),
+        )
+        .await;
+
+    let runtime = client_fx.engine.shared.tunnel.runtime().unwrap();
+    let outbound = match runtime.outbounds.node("hy2node").unwrap() {
+        concord_group::Node::Leaf(leaf) => leaf.outbound().clone(),
+        concord_group::Node::Group(_) => panic!("hy2node must be a leaf"),
+    };
+    let env = runtime.outbounds.env();
+    let dial = DialCx::new(&env, concord_common::Initiator::Proxy, None);
+    let tcp_dst = Address::Socket((Ipv4Addr::LOCALHOST, tcp_echo_port).into());
+    let udp_dst = Address::Socket((Ipv4Addr::LOCALHOST, udp_echo_port).into());
+
+    // 4. Open BOTH an active bidirectional QUIC TCP stream AND a live QUIC UDP association.
+    let mut tcp_stream = tokio::time::timeout(PATIENCE, outbound.connect(&dial, &tcp_dst))
+        .await
+        .unwrap()
+        .unwrap();
+    tcp_stream.write_all(b"quic-tcp-1").await.unwrap();
+    let mut tcp_reply = [0u8; 10];
+    tokio::time::timeout(PATIENCE, tcp_stream.read_exact(&mut tcp_reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&tcp_reply, b"quic-tcp-1");
+
+    let udp_session = tokio::time::timeout(PATIENCE, outbound.associate(&dial, &udp_dst))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut tx_pkt = PacketBuf::from_slice(b"quic-udp-1");
+    tokio::time::timeout(PATIENCE, udp_session.send(&mut tx_pkt, &udp_dst))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut rx_pkt = PacketBuf::take();
+    tokio::time::timeout(
+        PATIENCE,
+        std::future::poll_fn(|cx| udp_session.poll_recv(cx, &mut rx_pkt)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(rx_pkt.as_slice(), b"quic-udp-1");
+
+    // 5. Seed ChunkPool & PacketPools free-lists, then invoke host pressure level 2 (Android 14+
+    //    TRIM_MEMORY_BACKGROUND -> MitmPressure.NO_BODIES -> Engine::set_pressure(2)).
+    let tun_pool = concord_tun::testing::registered_chunk_pool();
+    let packet_pool = concord_proxy::stack::registered_packet_pool();
+    seed_all_pools(&tun_pool);
+    packet_pool.seed_cached();
+    assert!(packet_pool.retained_bytes() > 0);
+
+    client_fx.engine.set_pressure(2);
+    assert_all_pools_drained(&tun_pool);
+    assert_eq!(packet_pool.retained_bytes(), 0);
+
+    // 6. Both the active Hysteria2 QUIC TCP stream AND live QUIC UDP association MUST keep
+    //    transferring bidirectional payloads uninterrupted, and a new stream must reuse cleanly.
+    tcp_stream.write_all(b"quic-tcp-2").await.unwrap();
+    tokio::time::timeout(PATIENCE, tcp_stream.read_exact(&mut tcp_reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&tcp_reply, b"quic-tcp-2");
+
+    let mut tx_pkt2 = PacketBuf::from_slice(b"quic-udp-2");
+    tokio::time::timeout(PATIENCE, udp_session.send(&mut tx_pkt2, &udp_dst))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut rx_pkt2 = PacketBuf::take();
+    tokio::time::timeout(
+        PATIENCE,
+        std::future::poll_fn(|cx| udp_session.poll_recv(cx, &mut rx_pkt2)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(rx_pkt2.as_slice(), b"quic-udp-2");
+
+    let mut tcp_stream2 = tokio::time::timeout(PATIENCE, outbound.connect(&dial, &tcp_dst))
+        .await
+        .unwrap()
+        .unwrap();
+    tcp_stream2.write_all(b"quic-tcp-3").await.unwrap();
+    tokio::time::timeout(PATIENCE, tcp_stream2.read_exact(&mut tcp_reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&tcp_reply, b"quic-tcp-3");
+
+    // 7. Severe-release control check: `Engine::release_memory()` DOES reset outbound sessions,
+    //    tearing down the active QUIC stream and UDP association while allowing clean redial.
+    client_fx.engine.release_memory();
+    let closed_tcp = tokio::time::timeout(PATIENCE, tcp_stream.read_u8())
+        .await
+        .unwrap();
+    assert!(
+        closed_tcp.is_err(),
+        "release_memory() severe-release control must tear down active Hysteria2 QUIC stream"
+    );
+    let mut rx_closed = PacketBuf::take();
+    let closed_udp = tokio::time::timeout(
+        PATIENCE,
+        std::future::poll_fn(|cx| udp_session.poll_recv(cx, &mut rx_closed)),
+    )
+    .await
+    .unwrap();
+    assert!(
+        closed_udp.is_err(),
+        "release_memory() severe-release control must tear down active Hysteria2 UDP association"
+    );
+
+    // Clean recovery after severe release: redialing establishes a new working Hysteria2 session.
+    let mut recovered = tokio::time::timeout(PATIENCE, outbound.connect(&dial, &tcp_dst))
+        .await
+        .unwrap()
+        .unwrap();
+    recovered.write_all(b"quic-tcp-4").await.unwrap();
+    tokio::time::timeout(PATIENCE, recovered.read_exact(&mut tcp_reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&tcp_reply, b"quic-tcp-4");
+
+    drop(recovered);
+    drop(tcp_stream2);
+    drop(tcp_stream);
+    drop(udp_session);
+    client_fx.engine.shutdown().await;
+    server_engine.shutdown().await;
+    tcp_echo_srv.abort();
+    udp_echo_srv.abort();
+}

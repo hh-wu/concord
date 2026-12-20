@@ -6,15 +6,19 @@ mod request;
 
 use std::future::Future;
 use std::io;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use concord_common::{
-    Address, BoxStream, CoreError, DialCx, Outbound, OutboundInfo, OutboundKind, PacketSession,
+    Address, BoxRead, BoxStream, BoxWrite, CoreError, DialCx, Outbound, OutboundInfo, OutboundKind,
+    PacketSession, Stream,
 };
 use concord_config::proxy::{NaiveOpts, ProxyDef};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use self::conn::{Conn, Dialer, Retired, is_unprocessed};
 use self::h2::Windows;
@@ -23,13 +27,15 @@ use self::request::{Negotiated, Template, reply};
 use crate::ctx::{BuildCtx, BuildError};
 use crate::link::simple_link;
 use crate::node::Egress;
-use crate::session_slot::SessionSlot;
-use crate::session_slot::{Resets, Ticket};
+use crate::session_slot::{Lease, LeaseGuard, Resets, SessionSlot, Ticket};
 use crate::uot;
 use crate::util::lock;
 
 /// Chrome's ALPN list; the server must pick h2, there is no HTTP/1.1 fallback.
 const ALPN: [&str; 2] = ["h2", "http/1.1"];
+/// Close idle Naive H3 QUIC sessions after 60s with 0 open streams (Lean 4
+/// `idle_reaping_overnight_dominance`).
+const IDLE_REAP: Duration = Duration::from_secs(60);
 
 /// Connections a slot moved off while they still carry streams, for a reset to close. `resets`
 /// lets a slot that moved off one while a reset ran close it rather than keep it past the reset.
@@ -65,10 +71,23 @@ async fn bounded<T>(
 }
 
 impl Naive {
+    fn new_slot(&self) -> Arc<SessionSlot<Conn>> {
+        match &self.dialer {
+            Dialer::H3(link) => {
+                SessionSlot::with_idle_reaper(IDLE_REAP, link.tasks.clone(), |conn: Arc<Conn>| {
+                    conn.close();
+                })
+            }
+            Dialer::H2 { .. } => Arc::default(),
+        }
+    }
+
     /// One of `insecure-concurrency` connections, taken in turn as cronet-go does.
-    async fn session(&self, cx: &DialCx<'_>) -> io::Result<Arc<Conn>> {
+    async fn session(&self, cx: &DialCx<'_>) -> io::Result<Lease<Conn>> {
         if cx.barred().is_some() {
-            return bounded(cx.remaining(), self.dialer.connect(cx)).await;
+            return bounded(cx.remaining(), self.dialer.connect(cx))
+                .await
+                .map(Lease::untracked);
         }
         let turn = self.next.fetch_add(1, Ordering::Relaxed) % self.concurrency;
         let slot = {
@@ -76,8 +95,8 @@ impl Naive {
             match slots.get(turn) {
                 Some(slot) => slot.clone(),
                 None => {
-                    slots.resize_with(turn, Arc::default);
-                    let slot = Arc::<SessionSlot<Conn>>::default();
+                    slots.resize_with(turn, || self.new_slot());
+                    let slot = self.new_slot();
                     slots.push(slot.clone());
                     slot
                 }
@@ -89,14 +108,14 @@ impl Naive {
         };
         let limit = cx.remaining();
         let conn = slot
-            .offer(
+            .offer_leased(
                 cx,
                 Conn::usable,
                 async |cx| bounded(limit, self.dialer.connect(cx)).await,
                 |conn| conn.close(),
             )
             .await?;
-        if let Some(held) = held.filter(|held| !Arc::ptr_eq(held, &conn)) {
+        if let Some(held) = held.filter(|held| !Arc::ptr_eq(held, conn.conn())) {
             self.retire(&held, since);
         }
         Ok(conn)
@@ -135,7 +154,7 @@ impl Naive {
         let request = self.template.request(dst)?;
         let opened = bounded(cx.remaining(), session.open(request)).await?;
         let negotiated = self.negotiated.clone();
-        match negotiated.get() {
+        let stream = match negotiated.get() {
             Some(expected) => {
                 let check = Box::new(move |head: &http::response::Parts| {
                     let padding = reply(head.status, &head.headers)?;
@@ -149,7 +168,7 @@ impl Naive {
                         ))
                     }
                 });
-                Ok(expected.wrap(opened.early(check)))
+                expected.wrap(opened.early(check))
             }
             None => {
                 let mut agreed = PaddingType::None;
@@ -162,9 +181,134 @@ impl Naive {
                 )
                 .await?;
                 negotiated.set(agreed);
-                Ok(agreed.wrap(stream))
+                agreed.wrap(stream)
             }
-        }
+        };
+        let (_, guard) = session.into_parts();
+        Ok(match guard {
+            Some(lease) => Box::new(LeasedStream {
+                inner: stream,
+                lease,
+            }),
+            None => stream,
+        })
+    }
+}
+
+struct LeasedStream {
+    inner: BoxStream,
+    lease: LeaseGuard,
+}
+
+impl AsyncRead for LeasedStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for LeasedStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+impl Stream for LeasedStream {
+    concord_common::stream_policy!(inner;
+        forward: read_requirements, write_requirements, poll_read_buffer, poll_write_buffer, peer_addr, needs_handshake;
+        own: into_split;
+        default: tcp, direct, into_tcp);
+
+    fn into_split(self: Box<Self>) -> (BoxRead, BoxWrite) {
+        let LeasedStream { inner, lease } = *self;
+        let (read, write) = inner.into_split();
+        (
+            Box::new(LeasedRead {
+                inner: read,
+                _lease: lease.clone(),
+            }),
+            Box::new(LeasedWrite {
+                inner: write,
+                _lease: lease,
+            }),
+        )
+    }
+}
+
+struct LeasedRead {
+    inner: BoxRead,
+    _lease: LeaseGuard,
+}
+
+impl AsyncRead for LeasedRead {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+struct LeasedWrite {
+    inner: BoxWrite,
+    _lease: LeaseGuard,
+}
+
+impl AsyncWrite for LeasedWrite {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
     }
 }
 

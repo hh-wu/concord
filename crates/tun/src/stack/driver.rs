@@ -269,8 +269,9 @@ struct Driver<D: Device> {
     /// `recvmsg_x` walks every slot it is handed, so the batch follows what the device delivers.
     rx_batch: usize,
     options: StackOptions,
-    sleep: Pin<Box<Sleep>>,
-    next_sweep: u64,
+    sleep: Option<Pin<Box<Sleep>>>,
+    next_sweep: Option<u64>,
+    idle_trimmed: bool,
     queue: QueueRole,
     tcp_reported: usize,
     udp_reported: usize,
@@ -340,8 +341,9 @@ impl<D: Device> Driver<D> {
             read_retry: READ_RETRY_INITIAL,
             rx_batch: device_batch.min(RX_BATCH_START),
             options: StackOptions { mtu, ..options },
-            sleep: Box::pin(tokio::time::sleep(Duration::ZERO)),
-            next_sweep: SWEEP_INTERVAL,
+            sleep: None,
+            next_sweep: None,
+            idle_trimmed: true,
             queue,
             tcp_reported: 0,
             udp_reported: 0,
@@ -391,7 +393,7 @@ impl<D: Device> Driver<D> {
         }
         let now = self.tcp.now();
         self.fragments.expire(now);
-        if now >= self.next_sweep {
+        if self.next_sweep.is_some_and(|at| now >= at) {
             let now_i = i64::try_from(now).unwrap_or(i64::MAX);
             self.udp.sweep(now_i);
             report(
@@ -402,7 +404,26 @@ impl<D: Device> Driver<D> {
             if let QueueRole::Multi { index, queues } = &self.queue {
                 queues.retain(*index, |(local, remote)| self.tcp.owns(*local, *remote));
             }
-            self.next_sweep = now + SWEEP_INTERVAL;
+            self.next_sweep = None;
+        }
+        // When empty, trim this driver's own `ChunkPool` free-list once and disarm the 30s sweep
+        // timer so an idle TUN stack incurs 0 periodic CPU wakeups (global proxy pools are trimmed
+        // separately on memory pressure via `Engine::set_pressure`).
+        let idle = self.tcp.is_empty() && self.udp.len() == 0 && self.fragments.is_empty();
+        if idle {
+            self.next_sweep = None;
+            if !self.idle_trimmed {
+                if let QueueRole::Multi { index, queues } = &self.queue {
+                    queues.retain(*index, |(local, remote)| self.tcp.owns(*local, *remote));
+                }
+                self.tcp.trim_pool();
+                self.idle_trimmed = true;
+            }
+        } else {
+            self.idle_trimmed = false;
+            if self.next_sweep.is_none() {
+                self.next_sweep = Some(now + SWEEP_INTERVAL);
+            }
         }
         report(
             &self.pool.stats.tcp_active,
@@ -429,12 +450,26 @@ impl<D: Device> Driver<D> {
             deadline,
             self.fragments.next_deadline(),
             self.blocked_frame.as_ref().map(|frame| frame.deadline),
+            self.next_sweep,
         ]
         .into_iter()
         .flatten()
-        .fold(self.next_sweep, u64::min);
-        self.sleep.as_mut().reset(self.tcp.instant_at(next));
-        if self.sleep.as_mut().poll(cx).is_ready() {
+        .min();
+        let Some(next) = next else {
+            self.sleep = None;
+            return;
+        };
+        let instant = self.tcp.instant_at(next);
+        let sleep = match &mut self.sleep {
+            Some(sleep) => {
+                sleep.as_mut().reset(instant);
+                sleep
+            }
+            None => self
+                .sleep
+                .insert(Box::pin(tokio::time::sleep_until(instant))),
+        };
+        if sleep.as_mut().poll(cx).is_ready() {
             cx.waker().wake_by_ref();
         }
     }
@@ -494,6 +529,35 @@ mod owner_tests {
         for kind in [BrokenPipe, UnexpectedEof, PermissionDenied, Other] {
             assert!(!recoverable_read(&kind.into()));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn idle_tun_driver_disarms_timer_and_trims_pool_when_empty() {
+        let mut driver = Driver::new(
+            StackOptions::new(Tasks::current(Default::default(), Default::default())),
+            Silent,
+            Arc::new(Idle),
+            QueueRole::Single,
+        );
+        driver.tcp.seed_cached_chunk();
+        assert!(driver.tcp.cached_chunks() > 0);
+        driver.idle_trimmed = false;
+        driver.next_sweep = Some(SWEEP_INTERVAL);
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(driver.poll_run(&mut cx).is_pending());
+        assert!(
+            driver.sleep.is_none(),
+            "idle TUN driver must disarm Tokio sleep timer completely"
+        );
+        assert!(driver.next_sweep.is_none());
+        assert!(driver.idle_trimmed);
+        assert_eq!(
+            driver.tcp.cached_chunks(),
+            0,
+            "idle TUN driver must trim ChunkPool back to 0 cached chunks"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -651,7 +715,7 @@ mod owner_tests {
                 StackOptions::new(Tasks::current(Default::default(), Default::default()));
             options.udp_timeout = Duration::from_secs(1);
             if matches!(role, QueueRole::Multi { .. }) {
-                assert_eq!(queues.claim(key, 0), 0);
+                assert_eq!(queues.claim(key, 0).owner, 0);
             }
             let mut driver = Driver::new(options, Starved::default(), Arc::new(Idle), role);
             driver.udp.reply_for(local);
@@ -1459,5 +1523,202 @@ mod owner_tests {
             .sum();
         assert_eq!(sum, TABLE_LIMIT);
         assert_eq!(udp_table_limit(&QueueRole::Single), TABLE_LIMIT);
+    }
+
+    fn syn_packet(src: std::net::SocketAddr, dst: std::net::SocketAddr) -> Vec<u8> {
+        use concord_netstack::wire::{FLAG_SYN, TcpHeader, emit_tcp};
+
+        let header = TcpHeader {
+            src,
+            dst,
+            seq: 1000,
+            ack: 0,
+            flags: FLAG_SYN,
+            window: 4096,
+        };
+        let mut packet = vec![0; 128];
+        let len = emit_tcp(
+            &mut packet,
+            &header,
+            &Default::default(),
+            0,
+            L4Checksum::Full,
+            |_| Some(()),
+        )
+        .unwrap();
+        packet.truncate(len);
+        packet
+    }
+
+    struct VerdictSink(crate::stack::Verdict);
+    impl FlowSink for VerdictSink {
+        fn judge(&self, _: &concord_common::FlowKey, _: &[u8]) -> crate::stack::Verdict {
+            self.0
+        }
+        fn tcp(&self, _: concord_common::FlowKey, _: concord_common::BoxStream) {}
+        fn udp(&self, _: concord_common::FlowKey, _: &[u8], _: &Arc<dyn concord_common::UdpReply>) {
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_handoff_to_full_inbox_rolls_back_new_reservation_and_keeps_existing_owner() {
+        let queues = Arc::new(Queues::new(2));
+        let mut driver0 = Driver::new(
+            StackOptions::new(Tasks::current(Default::default(), Default::default())),
+            Silent,
+            Arc::new(Idle),
+            QueueRole::Multi {
+                index: 0,
+                queues: Arc::clone(&queues),
+            },
+        );
+        let mut driver1 = Driver::new(
+            StackOptions::new(Tasks::current(Default::default(), Default::default())),
+            Silent,
+            Arc::new(Idle),
+            QueueRole::Multi {
+                index: 1,
+                queues: Arc::clone(&queues),
+            },
+        );
+        assert!(driver1.tcp.is_empty());
+        assert!(driver1.idle_trimmed);
+        assert!(driver1.next_sweep.is_none());
+
+        // Open one flow on queue 0 so the next new SYN rotates to continuously empty queue 1.
+        let seed0_remote = "10.0.0.2:5000".parse().unwrap();
+        let seed0_local = "192.0.2.1:443".parse().unwrap();
+        let seed0_syn = syn_packet(seed0_remote, seed0_local);
+        driver0.handle_packet(&seed0_syn, &mut concord_netstack::Gather::default());
+        assert_eq!(driver0.tcp.len(), 1);
+        assert_eq!(queues.owner(&(seed0_local, seed0_remote)), Some(0));
+        assert_eq!(queues.owner_count(), 1);
+
+        // Fill target queue 1's inbox so handoffs from queue 0 fail.
+        for _ in 0..crate::stack::queues::INBOX_LIMIT {
+            assert!(queues.forward(1, b"filler"));
+        }
+        assert!(!queues.forward(1, b"overflow"));
+
+        // A brand-new SYN targeting full queue 1 must roll back its reservation immediately.
+        let failed_remote = "10.0.0.2:5001".parse().unwrap();
+        let failed_local = "192.0.2.1:443".parse().unwrap();
+        let failed_syn = syn_packet(failed_remote, failed_local);
+        driver0.handle_packet(&failed_syn, &mut concord_netstack::Gather::default());
+        assert_eq!(driver0.pool.stats.rx_handoff.load(Ordering::Relaxed), 1);
+        assert_eq!(queues.owner(&(failed_local, failed_remote)), None);
+        assert_eq!(queues.owner_count(), 1);
+
+        // Advance cursor back to queue 1 by opening a second flow on queue 0, clear filler,
+        // forward one SYN so queue 1 owns an existing reservation, then refill queue 1's inbox.
+        let _ = queues.take(1);
+        let seed1_remote = "10.0.0.2:5002".parse().unwrap();
+        let seed1_local = "192.0.2.1:443".parse().unwrap();
+        let seed1_syn = syn_packet(seed1_remote, seed1_local);
+        driver0.handle_packet(&seed1_syn, &mut concord_netstack::Gather::default());
+        assert_eq!(queues.owner(&(seed1_local, seed1_remote)), Some(0));
+
+        let existing_remote = "10.0.0.2:5003".parse().unwrap();
+        let existing_local = "192.0.2.1:443".parse().unwrap();
+        let existing_key = (existing_local, existing_remote);
+        let existing_syn = syn_packet(existing_remote, existing_local);
+        driver0.handle_packet(&existing_syn, &mut concord_netstack::Gather::default());
+        assert_eq!(queues.owner(&existing_key), Some(1));
+        assert_eq!(queues.owner_count(), 3);
+        for _ in 1..crate::stack::queues::INBOX_LIMIT {
+            assert!(queues.forward(1, b"filler"));
+        }
+        assert!(!queues.forward(1, b"overflow"));
+
+        // A duplicate SYN for an existing reservation hitting a full inbox must NOT evict it.
+        driver0.handle_packet(&existing_syn, &mut concord_netstack::Gather::default());
+        assert_eq!(driver0.pool.stats.rx_handoff.load(Ordering::Relaxed), 2);
+        assert_eq!(queues.owner(&existing_key), Some(1));
+        assert_eq!(queues.owner_count(), 3);
+
+        // A duplicate SYN for an adopted owner hitting a full inbox must also preserve it.
+        let existing_lease = queues
+            .flow_owner(1)
+            .acquire(existing_local, existing_remote)
+            .unwrap();
+        driver0.handle_packet(&existing_syn, &mut concord_netstack::Gather::default());
+        assert_eq!(driver0.pool.stats.rx_handoff.load(Ordering::Relaxed), 3);
+        assert_eq!(queues.owner(&existing_key), Some(1));
+        assert_eq!(queues.owner_count(), 3);
+
+        // Continuously empty queue 1 stays idle/zero-wakeup and drops leave zero orphaned owners.
+        assert!(driver1.tcp.is_empty());
+        assert!(driver1.idle_trimmed);
+        assert!(driver1.sleep.is_none());
+        drop(existing_lease);
+        drop(driver0);
+        assert_eq!(queues.owner_count(), 0);
+        // Drain inbox so driver1 can poll cleanly and remain zero-wakeup empty.
+        let _ = queues.take(1);
+        assert!(
+            driver1
+                .poll_run(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert!(driver1.tcp.is_empty());
+        assert!(driver1.idle_trimmed);
+        assert!(driver1.next_sweep.is_none());
+        assert!(driver1.sleep.is_none());
+        assert_eq!(queues.owner_count(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn forwarded_syn_rejected_by_continuously_empty_target_leaves_no_orphaned_owner() {
+        for verdict in [crate::stack::Verdict::Reject, crate::stack::Verdict::Drop] {
+            let queues = Arc::new(Queues::new(2));
+            let mut driver0 = Driver::new(
+                StackOptions::new(Tasks::current(Default::default(), Default::default())),
+                Silent,
+                Arc::new(Idle),
+                QueueRole::Multi {
+                    index: 0,
+                    queues: Arc::clone(&queues),
+                },
+            );
+            let mut driver1 = Driver::new(
+                StackOptions::new(Tasks::current(Default::default(), Default::default())),
+                Silent,
+                Arc::new(VerdictSink(verdict)),
+                QueueRole::Multi {
+                    index: 1,
+                    queues: Arc::clone(&queues),
+                },
+            );
+
+            // Seed flow on queue 0 so the next SYN is forwarded to continuously empty queue 1.
+            let seed_remote = "10.0.0.2:5000".parse().unwrap();
+            let seed_local = "192.0.2.1:443".parse().unwrap();
+            let seed_syn = syn_packet(seed_remote, seed_local);
+            driver0.handle_packet(&seed_syn, &mut concord_netstack::Gather::default());
+            assert_eq!(driver0.tcp.len(), 1);
+            assert_eq!(queues.owner(&(seed_local, seed_remote)), Some(0));
+
+            let rejected_remote = "10.0.0.2:5001".parse().unwrap();
+            let rejected_local = "192.0.2.1:443".parse().unwrap();
+            let rejected_key = (rejected_local, rejected_remote);
+            let rejected_syn = syn_packet(rejected_remote, rejected_local);
+            driver0.handle_packet(&rejected_syn, &mut concord_netstack::Gather::default());
+            assert_eq!(driver0.pool.stats.rx_handoff.load(Ordering::Relaxed), 0);
+            assert_eq!(queues.owner(&rejected_key), Some(1));
+            assert_eq!(queues.owner_count(), 2);
+
+            // Target queue 1 wakes, drains the handoff, rejects/drops it, and stays continuously empty.
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(driver1.poll_run(&mut cx).is_pending());
+            assert!(driver1.tcp.is_empty());
+            assert!(driver1.idle_trimmed);
+            assert!(driver1.next_sweep.is_none());
+            assert!(driver1.sleep.is_none());
+            assert_eq!(queues.owner(&rejected_key), None);
+            assert_eq!(queues.owner_count(), 1);
+
+            drop(driver0);
+            assert_eq!(queues.owner_count(), 0);
+        }
     }
 }

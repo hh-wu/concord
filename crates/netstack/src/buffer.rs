@@ -72,6 +72,11 @@ impl ChunkPool {
             return;
         }
         let mut free = lock(&self.free);
+        // Re-check under the pool mutex so a concurrent `trim()` after pressure publication cannot
+        // observe an empty list only to have this thread push a stale chunk immediately after.
+        if under_memory_pressure() {
+            return;
+        }
         if free.len() < self.limit {
             free.push(chunk);
         }

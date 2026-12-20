@@ -673,11 +673,11 @@ func NewConn(opts Options) (*Conn, error) {
 	}
 	c.eventBus = opts.EventBus
 	c.port.Store(uint32(opts.Port))
-	if canShareUDPPort && hasUDPTransport && opts.TestOnlyPacketListener == nil && !debugAlwaysDERP() {
+	if canShareUDPPort && hasUDPTransport && opts.TestOnlyPacketListener == nil && opts.NetMon.ListenPacketFunc() == nil && !debugAlwaysDERP() {
 		c.udpSockets = max(opts.UDPSockets, 1)
 	}
 	c.controlKnobs = opts.ControlKnobs
-	if runtime.GOOS == "linux" && c.controlKnobs != nil {
+	if (runtime.GOOS == "linux" || runtime.GOOS == "windows" || runtime.GOOS == "android") && c.controlKnobs != nil {
 		// Seed the cached "last applied" UDP offload knob values so the first
 		// netmap update doesn't spuriously trigger a rebind: bindSocket (called
 		// shortly after NewConn) will read these same knob values when
@@ -3208,7 +3208,7 @@ func (c *Conn) setNetworkMapInternal(self tailcfg.NodeView, peers []tailcfg.Node
 		c.initializedAt = mono.Now() // the netmap is being reset
 	}
 	initializedAt := c.initializedAt
-	if hasUDPTransport && runtime.GOOS == "linux" && c.controlKnobs != nil {
+	if hasUDPTransport && (runtime.GOOS == "linux" || runtime.GOOS == "windows" || runtime.GOOS == "android") && c.controlKnobs != nil {
 		curGRO = c.controlKnobs.DisableUDPGRO.Load()
 		curGSO = c.controlKnobs.DisableUDPGSO.Load()
 		if curGRO != c.appliedDisableUDPGRO || curGSO != c.appliedDisableUDPGSO {
@@ -3647,7 +3647,7 @@ var (
 func (c *connBind) BatchSize() int {
 	// TODO(raggi): determine by properties rather than hardcoding platform behavior
 	switch runtime.GOOS {
-	case "linux":
+	case "linux", "windows", "android":
 		return conn.IdealBatchSize
 	default:
 		return 1

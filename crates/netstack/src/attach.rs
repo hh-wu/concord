@@ -477,20 +477,22 @@ impl<'a> Gather<'a> {
     }
 
     /// Writes what is gathered to the attached socket and queues what it did not take in
-    /// `recv`. True when something was queued.
-    pub(crate) fn write(&mut self, state: &mut SharedState, pool: &ChunkPool) -> bool {
+    /// `recv`. Returns `(queued, written)` where `written` is strictly the bytes accepted by the
+    /// passthrough socket.
+    pub(crate) fn write(&mut self, state: &mut SharedState, pool: &ChunkPool) -> (bool, usize) {
         let gathered = self.slices.get(..self.count).unwrap_or_default();
         self.count = 0;
         self.bytes = 0;
         self.room = None;
         if gathered.is_empty() {
-            return false;
+            return (false, 0);
         }
-        let mut written = match &state.passthrough {
+        let accepted = match &state.passthrough {
             Some(socket) if state.recv.is_empty() => try_write(socket, gathered).unwrap_or(0),
             _ => 0,
         };
-        state.record_passed(written);
+        state.record_passed(accepted);
+        let mut written = accepted;
         let mut queued = false;
         for slice in gathered {
             let skip = written.min(slice.len());
@@ -500,7 +502,7 @@ impl<'a> Gather<'a> {
                 queued = true;
             }
         }
-        queued
+        (queued, accepted)
     }
 }
 

@@ -13,6 +13,7 @@ pub(crate) fn release_shared_pools() {
     PacketBuf::release_shared();
     StreamBuffer::release_shared();
     concord_tun::trim_pools();
+    concord_proxy::trim_pools();
 }
 
 pub(super) struct EngineWatchdogHost {
@@ -55,6 +56,7 @@ impl Drop for Engine {
 impl Engine {
     pub fn release_memory(&self) {
         self.reset_outbound_sessions();
+        release_shared_pools();
         concord_platform::release_free_memory();
     }
 

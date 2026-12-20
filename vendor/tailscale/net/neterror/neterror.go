@@ -26,14 +26,14 @@ func TreatAsLostUDP(err error) bool {
 		return false
 	}
 	switch runtime.GOOS {
-	case "linux":
-		// Linux, while not documented in the man page,
-		// returns EPERM when there's an OUTPUT rule with -j
-		// DROP or -j REJECT.  We use this very specific
-		// Linux+EPERM check rather than something super broad
-		// like net.Error.Temporary which could be anything.
+	case "linux", "android":
+		// Linux/Android, while not documented in the man page,
+		// return EPERM when there's an OUTPUT rule with -j
+		// DROP or -j REJECT (or Android netd firewall rules). We use this
+		// very specific Linux/Android+EPERM check rather than something super
+		// broad like net.Error.Temporary which could be anything.
 		//
-		// For now we only do this on Linux, as such outgoing
+		// For now we only do this on Linux and Android, as such outgoing
 		// firewall violations mapping to syscall errors
 		// hasn't yet been observed on other OSes.
 		return errors.Is(err, errEPERM)
@@ -79,4 +79,43 @@ func (e ErrUDPGSODisabled) Error() string {
 
 func (e ErrUDPGSODisabled) Unwrap() error {
 	return e.RetryErr
+}
+
+// Concord: structured batch-send progress so socket rebind retries only the
+// provably unsent suffix and never replays already-sent or unknown-progress
+// datagrams.
+
+// PartialWriteError wraps an error from a batched UDP send together with the
+// exact number of leading original datagrams already handed off to the OS on
+// the attempted socket.
+//
+// Callers retrying across a socket rebind may advance past Sent datagrams and
+// retry only the unsent suffix. Errors that do not report a known Sent count
+// must not trigger a whole-batch replay across a rebind.
+type PartialWriteError struct {
+	Sent int
+	Err  error
+}
+
+func (e *PartialWriteError) Error() string {
+	if e == nil || e.Err == nil {
+		return ""
+	}
+	return e.Err.Error()
+}
+
+func (e *PartialWriteError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// BatchProgress returns the exact number of leading original datagrams already
+// handed off before Err occurred, and whether that progress count is valid.
+func (e *PartialWriteError) BatchProgress() (sent int, known bool) {
+	if e == nil || e.Sent < 0 {
+		return 0, false
+	}
+	return e.Sent, true
 }
