@@ -1,8 +1,12 @@
+use std::sync::atomic::AtomicUsize;
+
 use dashmap::mapref::entry::Entry;
 use tokio::task::coop::consume_budget;
 
 use super::session::{aborted, dispatch, send};
 use super::*;
+
+const MAX_PENDING_SNIFF: usize = 256;
 
 pub(super) enum FlowSlot {
     Created(Arc<Flow>),
@@ -23,7 +27,7 @@ pub(super) struct FlowInit {
     pub(super) state: FlowState,
     pub(super) reply: Arc<dyn UdpReply>,
     pub(super) epoch: CloseEpoch,
-    pub(super) drop_checked: bool,
+    pub(super) pending_sniff: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -58,8 +62,37 @@ pub(crate) struct UdpNat {
     /// Counts the idle sweep's ticks.
     pub(super) clock: AtomicU32,
     pub(super) scanning: AtomicBool,
+    pub(super) sniffing: AtomicUsize,
     #[cfg(test)]
     pub(super) before_plain_publish: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+pub(super) struct SniffGuard<'a> {
+    nat: &'a UdpNat,
+    active: bool,
+}
+
+impl<'a> SniffGuard<'a> {
+    fn new(nat: &'a UdpNat, active: bool) -> Self {
+        Self { nat, active }
+    }
+
+    fn is_active(&self) -> bool {
+        self.active
+    }
+
+    fn release(&mut self) {
+        if self.active {
+            self.active = false;
+            self.nat.sniffing.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for SniffGuard<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 /// Tells the reply the session ended once its teardown is over, even if a step unwound.
@@ -135,6 +168,12 @@ impl UdpNat {
         session.inner.close();
     }
 
+    fn live_flows(&self) -> usize {
+        self.flows
+            .len()
+            .saturating_sub(self.sniffing.load(Ordering::Acquire))
+    }
+
     pub(super) fn get_or_create_flow(
         &self,
         id: FlowId,
@@ -158,7 +197,7 @@ impl UdpNat {
             // excess, and the new flow, queued last, is not the one to go.
             let victim = {
                 let mut recency = lock(&self.recency);
-                let full = self.flows.len() > MAX_FLOWS;
+                let full = self.live_flows() > MAX_FLOWS;
                 let victim = full.then(|| self.take_oldest(&mut recency)).flatten();
                 recency.entry(tick).or_default().push_back(recent);
                 victim
@@ -169,6 +208,54 @@ impl UdpNat {
             }
         }
         slot
+    }
+
+    pub(super) fn get_or_create_pending_flow(
+        &self,
+        id: FlowId,
+        make_flow: impl FnOnce() -> Arc<Flow>,
+    ) -> Option<FlowSlot> {
+        match self.flows.entry(id) {
+            Entry::Occupied(entry) => Some(FlowSlot::Existing(entry.get().clone())),
+            Entry::Vacant(entry) => {
+                self.sniffing
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                        (n < MAX_PENDING_SNIFF).then_some(n + 1)
+                    })
+                    .ok()?;
+                let flow = make_flow();
+                entry.insert(flow.clone());
+                Some(FlowSlot::Created(flow))
+            }
+        }
+    }
+
+    pub(super) fn admit_sniffed(&self, id: &FlowId, flow: &Arc<Flow>, guard: &mut SniffGuard<'_>) {
+        let tick = flow.last_active.load(Ordering::Relaxed);
+        let recent = Recent {
+            id: id.clone(),
+            flow: Arc::downgrade(flow),
+        };
+        let victim = {
+            let mut recency = lock(&self.recency);
+            guard.release();
+            let present = self
+                .flows
+                .get(id)
+                .is_some_and(|cur| Arc::ptr_eq(&*cur, flow));
+            if !present {
+                return;
+            }
+            let victim = (self.live_flows() > MAX_FLOWS)
+                .then(|| self.take_oldest(&mut recency))
+                .flatten();
+            recency.entry(tick).or_default().push_back(recent);
+            victim
+        };
+        if let Some((old_flow, binding)) = victim {
+            forget_round_flow();
+            old_flow.finish_retire(binding);
+        }
     }
 
     /// One eviction per insert into a full table, as sing-tun's freelru (sing
@@ -299,7 +386,7 @@ fn prepare_flow_state(
     runtime: &Runtime,
     meta: FlowMeta,
 ) -> Option<(FlowState, Option<QuicPlan>)> {
-    let state = FlowState::new(meta);
+    let mut state = FlowState::new(meta);
     if !state.valid() {
         tracing::warn!(
             "[Metadata] not valid: {} --> {}",
@@ -353,11 +440,21 @@ fn start_flow(
     let Some((state, plan)) = prepare_flow_state(inner, &runtime, meta) else {
         return;
     };
-    let drop_checked = plan.is_none();
+    let pending_sniff = plan.is_some();
     let epoch = CloseEpoch::capture(inner);
-    let slot = inner
-        .nat
-        .get_or_create_flow(id.clone(), move || build_flow(inner, plan));
+    let slot = if pending_sniff {
+        let Some(slot) = inner
+            .nat
+            .get_or_create_pending_flow(id.clone(), move || build_flow(inner, plan))
+        else {
+            return;
+        };
+        slot
+    } else {
+        inner
+            .nat
+            .get_or_create_flow(id.clone(), move || build_flow(inner, plan))
+    };
     let (flow, created) = match slot {
         FlowSlot::Existing(flow) => (flow, false),
         FlowSlot::Created(flow) => (flow, true),
@@ -374,7 +471,7 @@ fn start_flow(
                 state,
                 reply,
                 epoch,
-                drop_checked,
+                pending_sniff,
             },
         );
     }
@@ -384,17 +481,22 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
     let closing = init.epoch.closing.clone();
     let scope = init.scope.clone();
     let flow = init.flow.clone();
+    let mut sniff_guard = SniffGuard::new(&inner.nat, init.pending_sniff);
     let set_up = async {
         finish_sniffing(&init.flow, &mut init.state).await;
         if !matches!(*read(&init.flow.phase), FlowPhase::Setting) {
             return Ok(());
         }
         let _ = pre_handle(&mut init.state, &init.runtime.dns);
-        if !init.drop_checked
-            && let Some(slot) = inner.interceptor.load_full()
-            && slot.0.drop_quic(&init.state.intercept())
-        {
-            return Err(io::Error::other("QUIC dropped for MITM"));
+        if sniff_guard.is_active() {
+            if let Some(slot) = inner.interceptor.load_full()
+                && slot.0.drop_quic(&init.state.intercept())
+            {
+                return Err(io::Error::other("QUIC dropped for MITM"));
+            }
+            inner
+                .nat
+                .admit_sniffed(&init.id, &init.flow, &mut sniff_guard);
         }
         connect(&inner, &mut init).await
     };
@@ -404,6 +506,7 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
         None => set_up.await,
     };
     if !matches!(res, Some(Ok(()))) {
+        drop(sniff_guard);
         if let Some(Err(err)) = res {
             tracing::debug!(
                 "[UDP] {} --> {} failed: {err}",

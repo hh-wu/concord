@@ -208,3 +208,63 @@ async fn without_a_quic_sniffer_blocked_flow_preserves_full_nat_table() {
         &[(ADDRESS.to_string(), false)]
     );
 }
+
+async fn assert_sniff_blocked_preserves_full_nat_table(payload: Vec<Vec<u8>>, waited: bool) {
+    let (tunnel, inner) = inner();
+    let outbound = GateOutbound::arc(false, []);
+    let _runtime = test_runtime_with_sniffer(&tunnel, &inner, outbound.clone(), quic_dispatcher());
+    let blocker = Arc::new(Blocker {
+        listed: ADDRESS,
+        asked: Mutex::default(),
+    });
+    tunnel.set_interceptor(blocker.clone());
+
+    let mut existing = Vec::with_capacity(MAX_FLOWS);
+    for i in 0..MAX_FLOWS {
+        let id = FlowId {
+            src: SocketAddr::from(([10, 2, (i >> 8) as u8, (i & 0xff) as u8], 1000)),
+            conn: 0,
+            dst: Address::Socket(SocketAddr::from(([198, 51, 100, 1], 443))),
+        };
+        let _ = inner.nat.get_or_create_flow(id.clone(), pending_flow);
+        existing.push(id);
+    }
+    assert_eq!(inner.nat.flows.len(), MAX_FLOWS);
+
+    let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
+    let inbound = InboundInfo::new(InboundKind::Socks5);
+    let sent = Instant::now();
+    for chunk in &payload {
+        let blocked_flow = UdpFlow {
+            inbound: &inbound,
+            src: source(),
+            conn: 0,
+            dst: Address::Socket(SocketAddr::new(ADDRESS.parse().unwrap(), 443)),
+            dscp: 0,
+        };
+        handle(&inner, blocked_flow, UdpPayload::Borrowed(chunk), &reply);
+    }
+    sleep(QUIC_WAIT * 2).await;
+
+    assert_eq!(inner.nat.flows.len(), MAX_FLOWS);
+    for id in &existing {
+        assert!(inner.nat.flows.contains_key(id));
+    }
+    assert_eq!(outbound.dials.load(Ordering::SeqCst), 0);
+    let asked: Vec<(String, bool)> = lock(&blocker.asked)
+        .drain(..)
+        .map(|(name, at)| (name, at - sent >= QUIC_WAIT))
+        .collect();
+    assert_eq!(asked, vec![(ADDRESS.to_string(), waited)]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_a_quic_sniffer_failed_sniff_blocked_flow_preserves_full_nat_table() {
+    assert_sniff_blocked_preserves_full_nat_table(vec![vec![0x40; 32]], false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn with_a_quic_sniffer_timed_out_sniff_blocked_flow_preserves_full_nat_table() {
+    let partial = vec![client_hello().swap_remove(0)];
+    assert_sniff_blocked_preserves_full_nat_table(partial, true).await;
+}

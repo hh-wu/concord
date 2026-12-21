@@ -2238,6 +2238,7 @@ async fn a_flow_routes_with_the_options_of_the_runtime_it_began_in() {
             state: udp_state(dst),
             reply,
             epoch,
+            pending_sniff: false,
         },
     )
     .await;
@@ -2283,6 +2284,7 @@ async fn close_all_after_admission_before_first_poll_blocks_establish() {
             state: udp_state(dst.clone()),
             reply: reply.clone(),
             epoch,
+            pending_sniff: false,
         },
     );
 
@@ -2323,6 +2325,7 @@ async fn close_all_after_admission_before_first_poll_blocks_establish() {
             state: udp_state(dst),
             reply,
             epoch: live_epoch,
+            pending_sniff: false,
         },
     )
     .await;
@@ -3746,6 +3749,7 @@ async fn a_lookup_and_the_session_after_it_share_one_deadline() {
         state: udp_state(dst),
         reply: Arc::new(Client::default()),
         epoch: CloseEpoch::capture(&inner),
+        pending_sniff: false,
     };
     let began = tokio::time::Instant::now();
     let error = super::nat::connect(&inner, &mut init).await.unwrap_err();
