@@ -46,7 +46,7 @@ pub(crate) async fn client_handshake<S: AsyncRead + AsyncWrite + Unpin>(
         return Err(fail("SOCKS version error"));
     }
     match (choice[1], user) {
-        (AUTH_NONE, _) => {}
+        (AUTH_NONE, None) => {}
         (AUTH_PASSWORD, Some((name, pass))) => {
             let (name, pass) = (name.as_bytes(), pass.as_bytes());
             let name_len = u8::try_from(name.len()).map_err(|_| fail("username too long"))?;
@@ -340,6 +340,54 @@ mod tests {
         .unwrap();
         assert_eq!(bound, Address::new("10.0.0.1", 8080));
         assert!(server.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn password_auth_rejects_unadvertised_no_auth_selection() {
+        let (mut near, mut far) = duplex(1024);
+        let server = tokio::spawn(async move {
+            let mut greeting = [0u8; 3];
+            far.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [VERSION, 1, AUTH_PASSWORD]);
+            far.write_all(&[VERSION, AUTH_NONE]).await.unwrap();
+        });
+        let err = client_handshake(
+            &mut near,
+            CMD_CONNECT,
+            &Address::new("example.com", 443),
+            Some(("user", "pw")),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("no acceptable authentication method")
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_client_rejects_unadvertised_password_selection() {
+        let (mut near, mut far) = duplex(1024);
+        let server = tokio::spawn(async move {
+            let mut greeting = [0u8; 3];
+            far.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [VERSION, 1, AUTH_NONE]);
+            far.write_all(&[VERSION, AUTH_PASSWORD]).await.unwrap();
+        });
+        let err = client_handshake(
+            &mut near,
+            CMD_CONNECT,
+            &Address::new("example.com", 443),
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("no acceptable authentication method")
+        );
+        server.await.unwrap();
     }
 
     #[tokio::test]

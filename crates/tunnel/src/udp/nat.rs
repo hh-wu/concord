@@ -57,6 +57,23 @@ impl ConnectionMemory {
 pub(super) struct RetirePause {
     pub(super) paused: tokio::sync::Notify,
     pub(super) resume: tokio::sync::Notify,
+    pub(super) done: tokio::sync::Notify,
+}
+
+#[cfg(test)]
+impl RetirePause {
+    pub(super) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            paused: tokio::sync::Notify::new(),
+            resume: tokio::sync::Notify::new(),
+            done: tokio::sync::Notify::new(),
+        })
+    }
+
+    async fn wait(&self) {
+        self.paused.notify_one();
+        self.resume.notified().await;
+    }
 }
 
 #[derive(Default)]
@@ -582,16 +599,19 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
                 return Err(io::Error::other("QUIC dropped for MITM"));
             }
             #[cfg(test)]
-            let pause = lock(&inner.nat.before_pending_admit).take();
+            let admit_pause = lock(&inner.nat.before_pending_admit).take();
             #[cfg(test)]
-            if let Some(pause) = pause {
-                pause.paused.notify_one();
-                pause.resume.notified().await;
+            if let Some(ref pause) = admit_pause {
+                pause.wait().await;
             }
-            if !inner
+            let admitted = inner
                 .nat
-                .admit_sniffed(&init.id, &init.flow, &mut sniff_guard)
-            {
+                .admit_sniffed(&init.id, &init.flow, &mut sniff_guard);
+            #[cfg(test)]
+            if let Some(pause) = admit_pause {
+                pause.done.notify_one();
+            }
+            if !admitted {
                 return Ok(());
             }
         }
@@ -610,9 +630,8 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
             None
         };
         #[cfg(test)]
-        if let Some(pause) = pause {
-            pause.paused.notify_one();
-            pause.resume.notified().await;
+        if let Some(ref pause) = pause {
+            pause.wait().await;
         }
         if let Some(Err(err)) = res {
             tracing::debug!(
@@ -627,6 +646,10 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
                 .retire_pending_flow(&init.id, &flow, &mut sniff_guard);
         } else {
             inner.nat.retire_flow_instance(&init.id, &flow);
+        }
+        #[cfg(test)]
+        if let Some(pause) = pause {
+            pause.done.notify_one();
         }
     }
 }

@@ -297,10 +297,7 @@ async fn concurrent_ordinary_admission_during_rejected_sniff_retire_preserves_al
     }
     assert_eq!(inner.nat.flows.len(), MAX_FLOWS - 1);
 
-    let pause = Arc::new(super::nat::RetirePause {
-        paused: tokio::sync::Notify::new(),
-        resume: tokio::sync::Notify::new(),
-    });
+    let pause = super::nat::RetirePause::new();
     *lock(&inner.nat.before_rejected_retire) = Some(pause.clone());
 
     let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
@@ -334,7 +331,7 @@ async fn concurrent_ordinary_admission_during_rejected_sniff_retire_preserves_al
     ));
 
     pause.resume.notify_one();
-    tokio::task::yield_now().await;
+    pause.done.notified().await;
 
     assert_eq!(inner.nat.flows.len(), MAX_FLOWS);
     assert!(inner.nat.flows.contains_key(&ordinary_id));
@@ -688,10 +685,7 @@ async fn establish_skips_connect_when_pending_flow_replaced_before_admission() {
     }
     assert_eq!(inner.nat.flows.len(), MAX_FLOWS - 1);
 
-    let pause = Arc::new(super::nat::RetirePause {
-        paused: tokio::sync::Notify::new(),
-        resume: tokio::sync::Notify::new(),
-    });
+    let pause = super::nat::RetirePause::new();
     *lock(&inner.nat.before_pending_admit) = Some(pause.clone());
 
     let dst = Address::Socket(SocketAddr::new(ADDRESS.parse().unwrap(), 443));
@@ -727,7 +721,7 @@ async fn establish_skips_connect_when_pending_flow_replaced_before_admission() {
     assert_eq!(inner.nat.flows.len(), MAX_FLOWS);
 
     pause.resume.notify_one();
-    sleep(Duration::from_millis(50)).await;
+    pause.done.notified().await;
 
     assert_eq!(outbound.dials.load(Ordering::SeqCst), 0);
     assert!(inner.nat.slots.is_empty());
