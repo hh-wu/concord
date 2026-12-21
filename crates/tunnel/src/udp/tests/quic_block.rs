@@ -189,6 +189,7 @@ async fn without_a_quic_sniffer_blocked_flow_preserves_full_nat_table() {
     let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
     let inbound = InboundInfo::new(InboundKind::Socks5);
     let payload = client_hello().swap_remove(0);
+    let sent = Instant::now();
     let blocked_flow = UdpFlow {
         inbound: &inbound,
         src: source(),
@@ -204,10 +205,11 @@ async fn without_a_quic_sniffer_blocked_flow_preserves_full_nat_table() {
         assert!(inner.nat.flows.contains_key(id));
     }
     assert_eq!(outbound.dials.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        lock(&blocker.asked).as_slice(),
-        &[(ADDRESS.to_string(), false)]
-    );
+    let asked: Vec<_> = lock(&blocker.asked)
+        .drain(..)
+        .map(|(name, at)| (name, at - sent >= QUIC_WAIT))
+        .collect();
+    assert_eq!(asked.as_slice(), &[(ADDRESS.to_string(), false)]);
 }
 
 async fn assert_sniff_blocked_preserves_full_nat_table(payload: Vec<Vec<u8>>, waited: bool) {
@@ -406,7 +408,9 @@ async fn expiring_pending_flow_releases_sniff_count_before_ordinary_admission() 
             conn: 0,
             dst: Address::Socket(SocketAddr::from(([198, 51, 100, 4], 443))),
         };
-        let _ = inner.nat.get_or_create_flow(id, pending_flow);
+        let _ = inner
+            .nat
+            .get_or_create_flow(id, || Flow::new(1, SniffState::Idle));
     }
 
     let pending_id = FlowId {
