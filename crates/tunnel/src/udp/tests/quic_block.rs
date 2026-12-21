@@ -268,3 +268,72 @@ async fn with_a_quic_sniffer_timed_out_sniff_blocked_flow_preserves_full_nat_tab
     let partial = vec![client_hello().swap_remove(0)];
     assert_sniff_blocked_preserves_full_nat_table(partial, true).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_ordinary_admission_during_rejected_sniff_retire_preserves_all_live_flows() {
+    let (tunnel, inner) = inner();
+    let outbound = GateOutbound::arc(false, []);
+    let _runtime = test_runtime_with_sniffer(&tunnel, &inner, outbound, quic_dispatcher());
+    let blocker = Arc::new(Blocker {
+        listed: ADDRESS,
+        asked: Mutex::default(),
+    });
+    tunnel.set_interceptor(blocker);
+
+    let mut existing = Vec::with_capacity(MAX_FLOWS - 1);
+    for i in 0..(MAX_FLOWS - 1) {
+        let id = FlowId {
+            src: SocketAddr::from(([10, 3, (i >> 8) as u8, (i & 0xff) as u8], 1000)),
+            conn: 0,
+            dst: Address::Socket(SocketAddr::from(([198, 51, 100, 1], 443))),
+        };
+        let _ = inner.nat.get_or_create_flow(id.clone(), pending_flow);
+        existing.push(id);
+    }
+    assert_eq!(inner.nat.flows.len(), MAX_FLOWS - 1);
+
+    let pause = Arc::new(super::nat::RetirePause {
+        paused: tokio::sync::Notify::new(),
+        resume: tokio::sync::Notify::new(),
+    });
+    *lock(&inner.nat.before_rejected_retire) = Some(pause.clone());
+
+    let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
+    let inbound = InboundInfo::new(InboundKind::Socks5);
+    let short_header = vec![0x40; 32];
+    let blocked_flow = UdpFlow {
+        inbound: &inbound,
+        src: source(),
+        conn: 0,
+        dst: Address::Socket(SocketAddr::new(ADDRESS.parse().unwrap(), 443)),
+        dscp: 0,
+    };
+    handle(
+        &inner,
+        blocked_flow,
+        UdpPayload::Borrowed(&short_header),
+        &reply,
+    );
+    pause.paused.notified().await;
+
+    let ordinary_id = FlowId {
+        src: SocketAddr::from(([10, 4, 0, 1], 2000)),
+        conn: 0,
+        dst: Address::Socket(SocketAddr::from(([198, 51, 100, 2], 443))),
+    };
+    assert!(matches!(
+        inner
+            .nat
+            .get_or_create_flow(ordinary_id.clone(), pending_flow),
+        FlowSlot::Created(_)
+    ));
+
+    pause.resume.notify_one();
+    tokio::task::yield_now().await;
+
+    assert_eq!(inner.nat.flows.len(), MAX_FLOWS);
+    assert!(inner.nat.flows.contains_key(&ordinary_id));
+    for id in &existing {
+        assert!(inner.nat.flows.contains_key(id));
+    }
+}

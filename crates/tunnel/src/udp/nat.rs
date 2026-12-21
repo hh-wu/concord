@@ -53,6 +53,12 @@ impl ConnectionMemory {
     }
 }
 
+#[cfg(test)]
+pub(super) struct RetirePause {
+    pub(super) paused: tokio::sync::Notify,
+    pub(super) resume: tokio::sync::Notify,
+}
+
 #[derive(Default)]
 pub(crate) struct UdpNat {
     pub(super) flows: DashMap<FlowId, Arc<Flow>>,
@@ -65,6 +71,8 @@ pub(crate) struct UdpNat {
     pub(super) sniffing: AtomicUsize,
     #[cfg(test)]
     pub(super) before_plain_publish: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    pub(super) before_rejected_retire: Mutex<Option<Arc<RetirePause>>>,
 }
 
 pub(super) struct SniffGuard<'a> {
@@ -134,6 +142,23 @@ impl UdpNat {
         let binding = self
             .take_flow(id, Arc::as_ptr(flow))
             .map_or_else(|| flow.take_for_retire(), |(_, binding)| binding);
+        flow.finish_retire(binding);
+    }
+
+    pub(super) fn retire_pending_flow(
+        &self,
+        id: &FlowId,
+        flow: &Arc<Flow>,
+        guard: &mut SniffGuard<'_>,
+    ) {
+        let binding = {
+            let _recency = lock(&self.recency);
+            let binding = self
+                .take_flow(id, Arc::as_ptr(flow))
+                .map_or_else(|| flow.take_for_retire(), |(_, binding)| binding);
+            guard.release();
+            binding
+        };
         flow.finish_retire(binding);
     }
 
@@ -506,7 +531,13 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
         None => set_up.await,
     };
     if !matches!(res, Some(Ok(()))) {
-        drop(sniff_guard);
+        #[cfg(test)]
+        if sniff_guard.is_active()
+            && let Some(pause) = lock(&inner.nat.before_rejected_retire).take()
+        {
+            pause.paused.notify_one();
+            pause.resume.notified().await;
+        }
         if let Some(Err(err)) = res {
             tracing::debug!(
                 "[UDP] {} --> {} failed: {err}",
@@ -514,7 +545,13 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
                 init.state.remote_text()
             );
         }
-        inner.nat.retire_flow_instance(&init.id, &flow);
+        if sniff_guard.is_active() {
+            inner
+                .nat
+                .retire_pending_flow(&init.id, &flow, &mut sniff_guard);
+        } else {
+            inner.nat.retire_flow_instance(&init.id, &flow);
+        }
     }
 }
 
