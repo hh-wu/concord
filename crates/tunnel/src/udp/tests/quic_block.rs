@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use concord_common::BoxStream;
 
 use super::lifecycle::{GateOutbound, quic_dispatcher, test_runtime_with_sniffer};
+use super::nat::{FlowSlot, SniffGuard};
 use super::*;
 use crate::intercept::{ConnInterceptor, InterceptFlow, Offer};
 use crate::sniff::testdata::QUIC_NGINX;
@@ -336,4 +337,61 @@ async fn concurrent_ordinary_admission_during_rejected_sniff_retire_preserves_al
     for id in &existing {
         assert!(inner.nat.flows.contains_key(id));
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn concurrent_pending_creation_and_ordinary_admission_maintain_max_flows() {
+    let (_tunnel, inner) = inner();
+    for i in 0..MAX_FLOWS {
+        let id = FlowId {
+            src: SocketAddr::from(([10, 5, (i >> 8) as u8, (i & 0xff) as u8], 1000)),
+            conn: 0,
+            dst: Address::Socket(SocketAddr::from(([198, 51, 100, 1], 443))),
+        };
+        let _ = inner.nat.get_or_create_flow(id, pending_flow);
+    }
+    assert_eq!(inner.nat.flows.len(), MAX_FLOWS);
+
+    let pending: Vec<(FlowId, Arc<Flow>)> = std::thread::scope(|s| {
+        let nat = &inner.nat;
+        let t_pending = s.spawn(move || {
+            let mut created = Vec::new();
+            for i in 0..64 {
+                let id = FlowId {
+                    src: SocketAddr::from(([10, 6, 0, i as u8], 3000)),
+                    conn: 0,
+                    dst: Address::Socket(SocketAddr::from(([198, 51, 100, 2], 443))),
+                };
+                if let Some(FlowSlot::Created(flow)) =
+                    nat.get_or_create_pending_flow(id.clone(), pending_flow)
+                {
+                    created.push((id, flow));
+                }
+            }
+            created
+        });
+        let t_ordinary = s.spawn(move || {
+            for i in 0..64 {
+                let id = FlowId {
+                    src: SocketAddr::from(([10, 7, 0, i as u8], 4000)),
+                    conn: 0,
+                    dst: Address::Socket(SocketAddr::from(([198, 51, 100, 3], 443))),
+                };
+                let _ = nat.get_or_create_flow(id, pending_flow);
+            }
+        });
+        t_ordinary.join().unwrap();
+        t_pending.join().unwrap()
+    });
+
+    assert_eq!(
+        inner.nat.flows.len(),
+        MAX_FLOWS + pending.len(),
+        "ordinary admissions must still evict up to MAX_FLOWS live flows"
+    );
+    for (id, flow) in pending {
+        let mut guard = SniffGuard::new(&inner.nat, true);
+        inner.nat.retire_pending_flow(&id, &flow, &mut guard);
+    }
+    assert_eq!(inner.nat.flows.len(), MAX_FLOWS);
 }

@@ -81,7 +81,7 @@ pub(super) struct SniffGuard<'a> {
 }
 
 impl<'a> SniffGuard<'a> {
-    fn new(nat: &'a UdpNat, active: bool) -> Self {
+    pub(super) fn new(nat: &'a UdpNat, active: bool) -> Self {
         Self { nat, active }
     }
 
@@ -204,33 +204,37 @@ impl UdpNat {
         id: FlowId,
         make_flow: impl FnOnce() -> Arc<Flow>,
     ) -> FlowSlot {
-        let (slot, recent) = match self.flows.entry(id.clone()) {
-            Entry::Occupied(entry) => (FlowSlot::Existing(entry.get().clone()), None),
-            Entry::Vacant(entry) => {
-                let flow = make_flow();
-                let tick = flow.last_active.load(Ordering::Relaxed);
-                let recent = Recent {
-                    id,
-                    flow: Arc::downgrade(&flow),
-                };
-                entry.insert(flow.clone());
-                (FlowSlot::Created(flow), Some((tick, recent)))
-            }
-        };
-        if let Some((tick, recent)) = recent {
-            // Judged, taken and queued under one lock: two inserters never take for the same
-            // excess, and the new flow, queued last, is not the one to go.
-            let victim = {
-                let mut recency = lock(&self.recency);
+        if let Some(existing) = self.flows.get(&id) {
+            return FlowSlot::Existing(existing.clone());
+        }
+        let (slot, victim) = {
+            let mut recency = lock(&self.recency);
+            let (slot, recent) = match self.flows.entry(id.clone()) {
+                Entry::Occupied(entry) => (FlowSlot::Existing(entry.get().clone()), None),
+                Entry::Vacant(entry) => {
+                    let flow = make_flow();
+                    let tick = flow.last_active.load(Ordering::Relaxed);
+                    let recent = Recent {
+                        id,
+                        flow: Arc::downgrade(&flow),
+                    };
+                    entry.insert(flow.clone());
+                    (FlowSlot::Created(flow), Some((tick, recent)))
+                }
+            };
+            let victim = recent.and_then(|(tick, recent)| {
+                // Judged, taken and queued under one lock: two inserters never take for the same
+                // excess, and the new flow, queued last, is not the one to go.
                 let full = self.live_flows() > MAX_FLOWS;
                 let victim = full.then(|| self.take_oldest(&mut recency)).flatten();
                 recency.entry(tick).or_default().push_back(recent);
                 victim
-            };
-            if let Some((flow, binding)) = victim {
-                forget_round_flow();
-                flow.finish_retire(binding);
-            }
+            });
+            (slot, victim)
+        };
+        if let Some((flow, binding)) = victim {
+            forget_round_flow();
+            flow.finish_retire(binding);
         }
         slot
     }
@@ -240,6 +244,10 @@ impl UdpNat {
         id: FlowId,
         make_flow: impl FnOnce() -> Arc<Flow>,
     ) -> Option<FlowSlot> {
+        if let Some(existing) = self.flows.get(&id) {
+            return Some(FlowSlot::Existing(existing.clone()));
+        }
+        let _recency = lock(&self.recency);
         match self.flows.entry(id) {
             Entry::Occupied(entry) => Some(FlowSlot::Existing(entry.get().clone())),
             Entry::Vacant(entry) => {
@@ -532,9 +540,13 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
     };
     if !matches!(res, Some(Ok(()))) {
         #[cfg(test)]
-        if sniff_guard.is_active()
-            && let Some(pause) = lock(&inner.nat.before_rejected_retire).take()
-        {
+        let pause = if sniff_guard.is_active() {
+            lock(&inner.nat.before_rejected_retire).take()
+        } else {
+            None
+        };
+        #[cfg(test)]
+        if let Some(pause) = pause {
             pause.paused.notify_one();
             pause.resume.notified().await;
         }
