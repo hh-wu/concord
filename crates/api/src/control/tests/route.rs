@@ -47,7 +47,7 @@ async fn stop_releases_the_last_route_subscription_and_allows_rejoining() {
             leave,
             left: Mutex::new(done),
         }),
-        host: concord_engine::HostProfile::native(),
+        android: false,
         platform: Arc::new(NativePlatform::new()),
     });
     let control = Control::new(engine, bus.clone(), ControlOptions::default());
