@@ -936,6 +936,7 @@ pub(crate) mod tests {
                 sniff: SniffState::Idle,
             }),
             sniffed: Notify::new(),
+            pending_sniff: AtomicBool::new(false),
             last_active: AtomicU32::new(0),
         })
     }

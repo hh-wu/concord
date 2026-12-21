@@ -73,6 +73,8 @@ pub(crate) struct UdpNat {
     pub(super) before_plain_publish: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     pub(super) before_rejected_retire: Mutex<Option<Arc<RetirePause>>>,
+    #[cfg(test)]
+    pub(super) before_pending_admit: Mutex<Option<Arc<RetirePause>>>,
 }
 
 pub(super) struct SniffGuard<'a> {
@@ -288,7 +290,7 @@ impl UdpNat {
             Entry::Occupied(entry) => Some(FlowSlot::Existing(entry.get().clone())),
             Entry::Vacant(entry) => {
                 self.sniffing
-                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                         (n < MAX_PENDING_SNIFF).then_some(n + 1)
                     })
                     .ok()?;
@@ -564,12 +566,19 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
         if !matches!(*read(&init.flow.phase), FlowPhase::Setting) {
             return Ok(());
         }
-        let _ = pre_handle(&mut init.state, &init.runtime.dns);
+        pre_handle(&mut init.state, &init.runtime.dns).map_err(io::Error::other)?;
         if sniff_guard.is_active() {
             if let Some(slot) = inner.interceptor.load_full()
                 && slot.0.drop_quic(&init.state.intercept())
             {
                 return Err(io::Error::other("QUIC dropped for MITM"));
+            }
+            #[cfg(test)]
+            let pause = lock(&inner.nat.before_pending_admit).take();
+            #[cfg(test)]
+            if let Some(pause) = pause {
+                pause.paused.notify_one();
+                pause.resume.notified().await;
             }
             if !inner
                 .nat

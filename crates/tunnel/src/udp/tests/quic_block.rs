@@ -1,7 +1,9 @@
 use async_trait::async_trait;
 use concord_common::BoxStream;
 
-use super::lifecycle::{GateOutbound, quic_dispatcher, test_runtime_with_sniffer};
+use super::lifecycle::{
+    GateOutbound, quic_dispatcher, test_runtime_with_profile, test_runtime_with_sniffer,
+};
 use super::nat::{FlowSlot, SniffGuard};
 use super::*;
 use crate::intercept::{ConnInterceptor, InterceptFlow, Offer};
@@ -473,4 +475,142 @@ async fn failed_pending_admission_stops_establishment_without_creating_session()
     assert!(!inner.nat.admit_sniffed(&pending_id, &flow, &mut guard));
     assert_eq!(inner.nat.pending_sniff_count(), 0);
     assert!(inner.nat.slots.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn post_sniff_missing_fake_ip_retires_without_evicting_full_nat_table() {
+    let (tunnel, inner) = inner();
+    let outbound = GateOutbound::arc(false, []);
+    let mut profile = concord_config::Profile::rejected_empty();
+    profile.dns.enable = true;
+    profile.dns.enhanced_mode = concord_config::dns::EnhancedMode::FakeIp;
+    profile.dns.fake_ip_range = concord_config::net::IpCidr::parse("198.18.0.1/16");
+    let runtime = test_runtime_with_profile(
+        &tunnel,
+        &inner,
+        outbound.clone(),
+        quic_dispatcher(),
+        profile,
+    );
+    let fake_ip = runtime
+        .dns
+        .fake_ip_pools()
+        .next()
+        .expect("fake-ip pool")
+        .1
+        .lookup("stale-quic.example")
+        .expect("allocated fake ip");
+
+    let mut existing = Vec::with_capacity(MAX_FLOWS);
+    for i in 0..MAX_FLOWS {
+        let id = FlowId {
+            src: SocketAddr::from(([10, 11, (i >> 8) as u8, (i & 0xff) as u8], 1000)),
+            conn: 0,
+            dst: Address::Socket(SocketAddr::from(([198, 51, 100, 8], 443))),
+        };
+        let _ = inner
+            .nat
+            .get_or_create_flow(id.clone(), || Flow::new(1, SniffState::Idle));
+        existing.push(id);
+    }
+
+    let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
+    let inbound = InboundInfo::new(InboundKind::Socks5);
+    let partial = client_hello().swap_remove(0);
+    let flow = UdpFlow {
+        inbound: &inbound,
+        src: source(),
+        conn: 0,
+        dst: Address::Socket(SocketAddr::new(fake_ip, 443)),
+        dscp: 0,
+    };
+    handle(&inner, flow, UdpPayload::Borrowed(&partial), &reply);
+    assert_eq!(inner.nat.pending_sniff_count(), 1);
+
+    runtime.dns.flush_fake_ip();
+    sleep(QUIC_WAIT * 2).await;
+
+    assert_eq!(inner.nat.flows.len(), MAX_FLOWS);
+    assert_eq!(inner.nat.pending_sniff_count(), 0);
+    assert_eq!(outbound.dials.load(Ordering::SeqCst), 0);
+    assert!(inner.nat.slots.is_empty());
+    for id in &existing {
+        assert!(inner.nat.flows.contains_key(id));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn establish_skips_connect_when_pending_flow_replaced_before_admission() {
+    let (tunnel, inner) = inner();
+    let outbound = GateOutbound::arc(false, []);
+    let _runtime = test_runtime_with_sniffer(&tunnel, &inner, outbound.clone(), quic_dispatcher());
+
+    let mut existing = Vec::with_capacity(MAX_FLOWS - 1);
+    for i in 0..(MAX_FLOWS - 1) {
+        let id = FlowId {
+            src: SocketAddr::from(([10, 12, (i >> 8) as u8, (i & 0xff) as u8], 1000)),
+            conn: 0,
+            dst: Address::Socket(SocketAddr::from(([198, 51, 100, 9], 443))),
+        };
+        let _ = inner
+            .nat
+            .get_or_create_flow(id.clone(), || Flow::new(1, SniffState::Idle));
+        existing.push(id);
+    }
+    assert_eq!(inner.nat.flows.len(), MAX_FLOWS - 1);
+
+    let pause = Arc::new(super::nat::RetirePause {
+        paused: tokio::sync::Notify::new(),
+        resume: tokio::sync::Notify::new(),
+    });
+    *lock(&inner.nat.before_pending_admit) = Some(pause.clone());
+
+    let dst = Address::Socket(SocketAddr::new(ADDRESS.parse().unwrap(), 443));
+    let target_id = FlowId {
+        src: source(),
+        conn: 0,
+        dst: dst.clone(),
+    };
+    let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
+    let inbound = InboundInfo::new(InboundKind::Socks5);
+    for payload in client_hello() {
+        let udp = UdpFlow {
+            inbound: &inbound,
+            src: source(),
+            conn: 0,
+            dst: dst.clone(),
+            dscp: 0,
+        };
+        handle(&inner, udp, UdpPayload::Borrowed(&payload), &reply);
+    }
+    pause.paused.notified().await;
+
+    // Expire the pending flow and install a replacement flow at the same FlowId.
+    let expired = inner.nat.expire_idle_flows(60, 60);
+    assert_eq!(expired.len(), 1);
+    assert_eq!(inner.nat.pending_sniff_count(), 0);
+    let FlowSlot::Created(replacement) = inner
+        .nat
+        .get_or_create_flow(target_id.clone(), || Flow::new(1, SniffState::Idle))
+    else {
+        panic!("expected replacement flow to be created");
+    };
+    assert_eq!(inner.nat.flows.len(), MAX_FLOWS);
+
+    pause.resume.notify_one();
+    sleep(Duration::from_millis(50)).await;
+
+    assert_eq!(outbound.dials.load(Ordering::SeqCst), 0);
+    assert!(inner.nat.slots.is_empty());
+    assert_eq!(inner.nat.flows.len(), MAX_FLOWS);
+    assert_eq!(inner.nat.pending_sniff_count(), 0);
+    for id in &existing {
+        assert!(inner.nat.flows.contains_key(id));
+    }
+    let current = inner
+        .nat
+        .flows
+        .get(&target_id)
+        .expect("replacement flow must stay in NAT table");
+    assert!(Arc::ptr_eq(&*current, &replacement));
 }
