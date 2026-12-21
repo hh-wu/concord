@@ -522,7 +522,10 @@ impl Engine {
         .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "engine setup entry point carrying ticket, request, admission, and optional config barrier guard"
+    )]
     pub async fn setup_admitting_with_guard(
         self: &Arc<Self>,
         ticket: LifeTicket,

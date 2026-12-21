@@ -196,7 +196,10 @@ impl Control {
             .await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal apply path forwarding request context, error mapper, and config barrier guard"
+    )]
     async fn config_apply_with(
         &self,
         ticket: LifeTicket,

@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
+use concord_common::sync::lock;
 use concord_platform::{CallerScope, HomeDir};
 use tokio::sync::{Notify, OwnedMutexGuard, watch};
 
@@ -243,7 +244,7 @@ pub struct ConfigOpGuard {
 
 impl Drop for ConfigOpGuard {
     fn drop(&mut self) {
-        let mut active = self.ops.active.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = lock(&self.ops.active);
         active.remove(&self.seq);
         drop(active);
         self.ops.changed.notify_waiters();
@@ -252,7 +253,7 @@ impl Drop for ConfigOpGuard {
 
 impl ConfigOps {
     pub(crate) fn begin(self: &Arc<Self>) -> ConfigOpGuard {
-        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = lock(&self.active);
         let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
         active.insert(seq);
         drop(active);
@@ -263,7 +264,7 @@ impl ConfigOps {
     }
 
     pub(crate) fn sync_point(&self) -> ConfigSyncPoint {
-        let _active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let _active = lock(&self.active);
         ConfigSyncPoint(self.next_seq.load(Ordering::SeqCst))
     }
 
@@ -271,7 +272,7 @@ impl ConfigOps {
         loop {
             let notified = self.changed.notified();
             {
-                let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+                let active = lock(&self.active);
                 if active.first().is_none_or(|&oldest| oldest >= point.0) {
                     return;
                 }
