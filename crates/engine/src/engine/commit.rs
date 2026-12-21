@@ -233,6 +233,9 @@ pub(crate) struct ConfigOps {
     changed: Notify,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ConfigSyncPoint(u64);
+
 pub struct ConfigOpGuard {
     ops: Arc<ConfigOps>,
     seq: u64,
@@ -259,16 +262,17 @@ impl ConfigOps {
         }
     }
 
-    pub(crate) async fn wait_earlier(&self) {
-        let cutoff = {
-            let _active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-            self.next_seq.load(Ordering::SeqCst)
-        };
+    pub(crate) fn sync_point(&self) -> ConfigSyncPoint {
+        let _active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        ConfigSyncPoint(self.next_seq.load(Ordering::SeqCst))
+    }
+
+    pub(crate) async fn wait_before(&self, point: ConfigSyncPoint) {
         loop {
             let notified = self.changed.notified();
             {
                 let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
-                if active.first().is_none_or(|&oldest| oldest >= cutoff) {
+                if active.first().is_none_or(|&oldest| oldest >= point.0) {
                     return;
                 }
             }
@@ -287,6 +291,11 @@ impl Engine {
     /// Keeps subsequent `config.sync` callers waiting until this guard drops.
     pub fn begin_config_sync_barrier(&self) -> ConfigOpGuard {
         self.config_ops.begin()
+    }
+
+    /// Captures the ordering boundary for a `config.sync` request when it is accepted.
+    pub fn config_sync_point(&self) -> ConfigSyncPoint {
+        self.config_ops.sync_point()
     }
 
     /// Reads a regular file inside the home directory for
@@ -382,8 +391,13 @@ impl Engine {
     /// Waits until earlier configuration operations (including pre-admission reads, closing
     /// sessions, and handed-off commits) finish and release the config guard.
     pub async fn sync_config(&self) -> Result<(), Failure> {
+        self.sync_config_at(None).await
+    }
+
+    pub async fn sync_config_at(&self, point: Option<ConfigSyncPoint>) -> Result<(), Failure> {
         let ticket = self.life_ticket()?;
-        self.config_ops.wait_earlier().await;
+        let point = point.unwrap_or_else(|| self.config_ops.sync_point());
+        self.config_ops.wait_before(point).await;
         let _state = self.state.lock().await;
         self.lifetime.still(ticket)
     }

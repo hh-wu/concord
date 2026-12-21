@@ -17,7 +17,8 @@ pub use concord_engine::{
     UpdateRequest as ConfigUpdate,
 };
 pub use control::{
-    ConfigOpGuard, Control, ControlOptions, ControllerSettings, ListedProxyProvider, Reload,
+    ConfigBarrier, ConfigOpGuard, ConfigSyncPoint, Control, ControlOptions, ControllerSettings,
+    ListedProxyProvider, Reload,
 };
 pub use convert::connection_info;
 #[cfg(unix)]

@@ -5,11 +5,11 @@ use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use concord_api::{ConfigOpGuard, Control};
+use concord_api::{ConfigBarrier, ConfigOpGuard, Control};
 use concord_common::sync::lock;
 use concord_rpc::{
-    Incoming, MessageChannel, MessageReader, MessageWriter, SendError, Server,
-    frame_needs_config_barrier,
+    FrameConfigBarrier, Incoming, MessageChannel, MessageReader, MessageWriter, SendError, Server,
+    frame_config_barrier,
 };
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -22,12 +22,12 @@ pub trait Receiver: Send + 'static {
 
 struct HostFrame {
     incoming: Incoming,
-    guard: Option<ConfigOpGuard>,
+    barrier: Option<ConfigBarrier>,
 }
 
 struct HostReader {
     input: mpsc::UnboundedReceiver<HostFrame>,
-    pending_guard: Option<ConfigOpGuard>,
+    pending_barrier: Option<ConfigBarrier>,
 }
 
 struct HostWriter {
@@ -43,16 +43,16 @@ struct HostChannel {
 
 impl MessageReader for HostReader {
     async fn recv(&mut self) -> io::Result<Option<Incoming>> {
-        self.pending_guard = None;
+        self.pending_barrier = None;
         let Some(frame) = self.input.recv().await else {
             return Ok(None);
         };
-        self.pending_guard = frame.guard;
+        self.pending_barrier = frame.barrier;
         Ok(Some(frame.incoming))
     }
 
-    fn take_config_guard(&mut self) -> Option<ConfigOpGuard> {
-        self.pending_guard.take()
+    fn take_config_barrier(&mut self) -> Option<ConfigBarrier> {
+        self.pending_barrier.take()
     }
 }
 
@@ -78,7 +78,7 @@ impl MessageChannel for HostChannel {
         (
             HostReader {
                 input: self.input,
-                pending_guard: None,
+                pending_barrier: None,
             },
             HostWriter {
                 id: self.id,
@@ -160,21 +160,26 @@ impl Hub {
     /// limit is not copied: the session answers it `payload_too_large`, as the IPC framing does.
     pub fn send(&self, session: u64, message: &[u8]) -> bool {
         let len = message.len() as u64;
-        let (incoming, needs_barrier) = if len > self.server.max_message() {
-            (Incoming::Oversized { len }, false)
+        let (incoming, barrier_kind) = if len > self.server.max_message() {
+            (Incoming::Oversized { len }, None)
         } else {
             (
                 Incoming::Message(message.to_vec()),
-                frame_needs_config_barrier(message),
+                frame_config_barrier(message),
             )
         };
         let sessions = locked(&self.sessions);
         let Some(entry) = sessions.get(&session) else {
             return false;
         };
-        let guard =
-            needs_barrier.then(|| self.server.service().engine().begin_config_sync_barrier());
-        entry.input.send(HostFrame { incoming, guard }).is_ok()
+        let barrier = barrier_kind.map(|kind| {
+            let engine = self.server.service().engine();
+            match kind {
+                FrameConfigBarrier::Op => ConfigBarrier::Op(engine.begin_config_sync_barrier()),
+                FrameConfigBarrier::Sync => ConfigBarrier::Sync(engine.config_sync_point()),
+            }
+        });
+        entry.input.send(HostFrame { incoming, barrier }).is_ok()
     }
 
     /// Ends the session, cancelling everything it started. Closing twice is harmless.

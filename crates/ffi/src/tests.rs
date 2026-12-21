@@ -869,3 +869,164 @@ fn config_sync_waits_for_earlier_apply_queued_before_engine_dispatch() {
     local_hub.close(native_s);
     runtime.block_on(engine.shutdown());
 }
+
+#[test]
+fn config_sync_completes_before_later_mutations_queued_on_same_session() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let entered = runtime.enter();
+    let bus = EventBus::new();
+    let engine = Engine::new(EngineConfig {
+        sink: bus.clone(),
+        android: true,
+        platform: Arc::new(NativePlatform::new()),
+    });
+    let control = Control::new(engine.clone(), bus.clone(), ControlOptions::default());
+    let server = Arc::new(Server::new(control));
+    drop(entered);
+    let local_hub = Hub::new(runtime.handle().clone(), server);
+
+    let open_session = |hub: &Arc<Hub>| -> (u64, Inbox<Vec<u8>>) {
+        let (sender, inbox) = channel();
+        let tap = Tap {
+            sender,
+            alive: Arc::new(AtomicBool::new(true)),
+            released: Arc::new(AtomicUsize::new(0)),
+        };
+        let id = hub.open(Box::new(tap));
+        assert_ne!(id, 0);
+        let hello = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "core.hello",
+            "params": {"protocol": {"min": 1, "max": 1}, "client": {"name": "test", "version": "0"}}
+        })
+        .to_string()
+        .into_bytes();
+        assert!(hub.send(id, &hello));
+        let reply: Value = serde_json::from_slice(&inbox.recv_timeout(WAIT).unwrap()).unwrap();
+        assert!(reply.get("result").is_some(), "{reply}");
+        (id, inbox)
+    };
+    let send_rpc = |hub: &Arc<Hub>, session: u64, id: u64, method: &str, params: Value| {
+        let bytes = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+            .to_string()
+            .into_bytes();
+        assert!(hub.send(session, &bytes));
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    let config_path = home.path().join("config.yaml");
+    let config_a = "mixed-port: 0\nmode: rule\nrules:\n  - MATCH,DIRECT\n";
+    std::fs::write(&config_path, config_a).unwrap();
+    let profile_b_path = home.path().join("profile-b.yaml");
+    std::fs::write(&profile_b_path, "proxies: []\nrules:\n  - MATCH,DIRECT\n").unwrap();
+
+    let (session1, rx1) = open_session(&local_hub);
+    let (session2, rx2) = open_session(&local_hub);
+
+    send_rpc(
+        &local_hub,
+        session1,
+        2,
+        "core.init",
+        json!({"home": home.path().to_str().unwrap(), "version": 0}),
+    );
+    let init_reply: Value = serde_json::from_slice(&rx1.recv_timeout(WAIT).unwrap()).unwrap();
+    assert!(init_reply.get("result").is_some(), "{init_reply}");
+
+    let merged_b = json!({
+        "profile": {"path": profile_b_path.to_str().unwrap()},
+        "overlay": {"mixed-port": 0, "mode": "direct"}
+    });
+
+    let cases: [(&str, Value, u64); 3] = [
+        ("config.apply", merged_b.clone(), 10),
+        ("config.patch", json!({"mode": "rule"}), 20),
+        (
+            "core.init",
+            json!({"home": home.path().to_str().unwrap(), "version": 0}),
+            30,
+        ),
+    ];
+
+    for (method, params, base) in cases {
+        let (entered_a, resume_a) = engine.pause_next_before_admitted();
+        send_rpc(&local_hub, session1, base, "config.apply", json!({}));
+        runtime.block_on(async {
+            tokio::time::timeout(WAIT, entered_a)
+                .await
+                .unwrap()
+                .unwrap();
+        });
+
+        send_rpc(&local_hub, session1, base + 1, "config.sync", json!({}));
+        send_rpc(&local_hub, session1, base + 2, method, params);
+
+        resume_a.send(()).unwrap();
+        let first: Value = serde_json::from_slice(&rx1.recv_timeout(WAIT).unwrap()).unwrap();
+        let second: Value = serde_json::from_slice(&rx1.recv_timeout(WAIT).unwrap()).unwrap();
+        let third: Value = serde_json::from_slice(&rx1.recv_timeout(WAIT).unwrap()).unwrap();
+        assert_eq!(first["id"], base, "{first}");
+        assert!(first.get("result").is_some(), "{first}");
+        assert_eq!(second["id"], base + 1, "{second}");
+        assert!(second.get("result").is_some(), "{second}");
+        assert_eq!(third["id"], base + 2, "{third}");
+        assert!(third.get("result").is_some(), "{third}");
+    }
+
+    // Separate session holds an earlier active mutation X while session 1 queues S then B behind A.
+    let (entered_x, resume_x) = engine.pause_next_before_admitted();
+    send_rpc(&local_hub, session2, 40, "config.apply", json!({}));
+    runtime.block_on(async {
+        tokio::time::timeout(WAIT, entered_x)
+            .await
+            .unwrap()
+            .unwrap();
+    });
+
+    let (entered_a, resume_a) = engine.pause_next_before_admitted();
+    send_rpc(&local_hub, session1, 41, "config.apply", json!({}));
+    runtime.block_on(async {
+        tokio::time::timeout(WAIT, entered_a)
+            .await
+            .unwrap()
+            .unwrap();
+    });
+
+    send_rpc(&local_hub, session1, 42, "config.sync", json!({}));
+    send_rpc(&local_hub, session1, 43, "config.apply", merged_b);
+
+    resume_a.send(()).unwrap();
+    let reply_a: Value = serde_json::from_slice(&rx1.recv_timeout(WAIT).unwrap()).unwrap();
+    assert_eq!(reply_a["id"], 41, "{reply_a}");
+    assert!(reply_a.get("result").is_some(), "{reply_a}");
+    assert!(
+        rx1.recv_timeout(Duration::from_millis(40)).is_err(),
+        "config.sync must still wait for earlier active mutation X on session 2"
+    );
+
+    resume_x.send(()).unwrap();
+    let reply_x: Value = serde_json::from_slice(&rx2.recv_timeout(WAIT).unwrap()).unwrap();
+    assert_eq!(reply_x["id"], 40, "{reply_x}");
+    assert!(reply_x.get("result").is_some(), "{reply_x}");
+
+    let reply_s: Value = serde_json::from_slice(&rx1.recv_timeout(WAIT).unwrap()).unwrap();
+    let reply_b: Value = serde_json::from_slice(&rx1.recv_timeout(WAIT).unwrap()).unwrap();
+    assert_eq!(reply_s["id"], 42, "{reply_s}");
+    assert!(reply_s.get("result").is_some(), "{reply_s}");
+    assert_eq!(reply_b["id"], 43, "{reply_b}");
+    assert!(reply_b.get("result").is_some(), "{reply_b}");
+    assert!(
+        std::fs::read_to_string(&config_path)
+            .unwrap()
+            .contains("direct")
+    );
+
+    local_hub.close(session1);
+    local_hub.close(session2);
+    runtime.block_on(engine.shutdown());
+}

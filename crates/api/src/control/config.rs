@@ -4,9 +4,9 @@ use concord_common::mesh::InboundPorts;
 use concord_common::sync::lock;
 use concord_common::{CoreOptions, Origin};
 use concord_engine::{
-    ConfigOpGuard, ControllerCors, Failure, General, IpCidr, LifeTicket, OnCommitted, Outcome,
-    PeerAdmission, ProfileSource, SetupRequest, TunPatch as EngineTunPatch, UpdateRequest,
-    inbound_table, is_geox_key, ops,
+    ConfigOpGuard, ConfigSyncPoint, ControllerCors, Failure, General, IpCidr, LifeTicket,
+    OnCommitted, Outcome, PeerAdmission, ProfileSource, SetupRequest, TunPatch as EngineTunPatch,
+    UpdateRequest, inbound_table, is_geox_key, ops,
 };
 use concord_proto::ApiError;
 use concord_proto::types::*;
@@ -418,6 +418,18 @@ impl Control {
 
     pub(super) async fn config_sync(&self, _params: Empty) -> Result<Empty, ApiError> {
         self.engine.sync_config().await.map_err(core_error)?;
+        Ok(Empty {})
+    }
+
+    pub(super) async fn config_sync_at(
+        &self,
+        _params: Empty,
+        point: Option<ConfigSyncPoint>,
+    ) -> Result<Empty, ApiError> {
+        self.engine
+            .sync_config_at(point)
+            .await
+            .map_err(core_error)?;
         Ok(Empty {})
     }
 

@@ -71,7 +71,7 @@ pub use providers::ListedProxyProvider;
 pub use update::is_geox_key;
 
 pub(crate) use commit::{Claim, ConfigOps, Lifetime};
-pub use commit::{ConfigOpGuard, LifeTicket};
+pub use commit::{ConfigOpGuard, ConfigSyncPoint, LifeTicket};
 pub use mitm::{
     ConnectionExchanges, FailureReason, FetchFailure, MitmService, ModuleStatus, ResourceState,
     ResourceStatus,

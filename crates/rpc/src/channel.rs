@@ -25,7 +25,7 @@ pub trait MessageReader: Send + 'static {
     /// `None` is a clean close by the peer.
     fn recv(&mut self) -> impl Future<Output = io::Result<Option<Incoming>>> + Send;
 
-    fn take_config_guard(&mut self) -> Option<concord_api::ConfigOpGuard> {
+    fn take_config_barrier(&mut self) -> Option<concord_api::ConfigBarrier> {
         None
     }
 }

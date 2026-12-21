@@ -25,18 +25,24 @@ struct MethodPeek<'a> {
     method: Option<Cow<'a, str>>,
 }
 
-pub(crate) fn method_needs_config_barrier(name: &str) -> bool {
-    matches!(name, "config.apply" | "config.patch" | "core.init")
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameConfigBarrier {
+    Op,
+    Sync,
 }
 
-pub fn frame_needs_config_barrier(message: &[u8]) -> bool {
-    serde_json::from_slice::<MethodPeek<'_>>(message).is_ok_and(|peek| {
-        peek.id.is_some()
-            && peek
-                .method
-                .as_deref()
-                .is_some_and(method_needs_config_barrier)
-    })
+pub(crate) fn method_config_barrier(name: &str) -> Option<FrameConfigBarrier> {
+    match name {
+        "config.apply" | "config.patch" | "core.init" => Some(FrameConfigBarrier::Op),
+        "config.sync" => Some(FrameConfigBarrier::Sync),
+        _ => None,
+    }
+}
+
+pub fn frame_config_barrier(message: &[u8]) -> Option<FrameConfigBarrier> {
+    let peek = serde_json::from_slice::<MethodPeek<'_>>(message).ok()?;
+    peek.id?;
+    method_config_barrier(peek.method.as_deref()?)
 }
 
 fn id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {

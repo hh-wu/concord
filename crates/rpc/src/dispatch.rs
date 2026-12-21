@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use concord_api::{ConfigOpGuard, ControlService, Delivery};
+use concord_api::{ConfigBarrier, ControlService, Delivery};
 use concord_proto::ApiError;
-use concord_proto::types::{ConfigApplyParams, WatchOptions};
+use concord_proto::types::{ConfigApplyParams, Empty, WatchOptions};
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
@@ -127,26 +127,41 @@ macro_rules! invoke_table {
 
 concord_proto::with_methods!(invoke_table);
 
-pub fn invoke_with_guard<S: ControlService>(
+pub fn invoke_with_barrier<S: ControlService>(
     service: Arc<S>,
     name: &str,
     raw: Option<Box<RawValue>>,
     room: usize,
-    guard: Option<ConfigOpGuard>,
+    barrier: Option<ConfigBarrier>,
 ) -> Option<Call> {
     if name == "config.apply" {
+        let guard = match barrier {
+            Some(ConfigBarrier::Op(guard)) => Some(guard),
+            _ => None,
+        };
         return Some(Box::pin(async move {
             let params: ConfigApplyParams = decode(raw.as_deref())?;
             let result = service.config_apply_guarded(params, guard).await?;
             Ok(Reply::Unary(encode(&result)?))
         }));
     }
+    if name == "config.sync" {
+        let point = match barrier {
+            Some(ConfigBarrier::Sync(point)) => Some(point),
+            _ => None,
+        };
+        return Some(Box::pin(async move {
+            let params: Empty = decode(raw.as_deref())?;
+            let result = service.config_sync_at(params, point).await?;
+            Ok(Reply::Unary(encode(&result)?))
+        }));
+    }
     let call = invoke(service, name, raw, room)?;
-    Some(match guard {
-        Some(guard) => Box::pin(async move {
+    Some(match barrier {
+        Some(ConfigBarrier::Op(guard)) => Box::pin(async move {
             let _guard = guard;
             call.await
         }),
-        None => call,
+        _ => call,
     })
 }

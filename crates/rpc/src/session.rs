@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use concord_api::{ConfigOpGuard, ControlService};
+use concord_api::{ConfigBarrier, ControlService};
 use concord_common::sync::lock;
 use concord_proto::types::{HelloParams, HelloResult, Limits};
 use concord_proto::{
@@ -20,9 +20,10 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::dispatch::{Call, Reply, StreamReply, decode, invoke, invoke_with_guard};
+use crate::dispatch::{Call, Reply, StreamReply, decode, invoke, invoke_with_barrier};
 use crate::envelope::{
-    Envelope, error_response, id_key, method_needs_config_barrier, reply_within, result_room,
+    Envelope, FrameConfigBarrier, error_response, id_key, method_config_barrier, reply_within,
+    result_room,
 };
 use crate::pump::Pump;
 use crate::server::ServerConfig;
@@ -33,7 +34,7 @@ const MAX_INFLIGHT: usize = 200;
 
 struct AdmittedRequest {
     token: CancellationToken,
-    config_guard: Option<ConfigOpGuard>,
+    config_barrier: Option<ConfigBarrier>,
 }
 
 /// A session's admitted requests, each from admission until its final reply is in the
@@ -123,7 +124,7 @@ impl<S: ControlService> Session<S> {
     pub fn close(&self) {
         self.root.cancel();
         for entry in lock(&self.admitted).requests.values_mut() {
-            entry.config_guard.take();
+            entry.config_barrier.take();
         }
     }
 
@@ -172,13 +173,13 @@ impl<S: ControlService> Session<S> {
         bytes: &[u8],
         tasks: &mut tokio::task::JoinSet<()>,
     ) -> Option<Vec<u8>> {
-        self.handle_with_guard(bytes, None, tasks)
+        self.handle_with_barrier(bytes, None, tasks)
     }
 
-    pub fn handle_with_guard(
+    pub fn handle_with_barrier(
         self: &Arc<Self>,
         bytes: &[u8],
-        config_guard: Option<ConfigOpGuard>,
+        config_barrier: Option<ConfigBarrier>,
         tasks: &mut tokio::task::JoinSet<()>,
     ) -> Option<Vec<u8>> {
         while tasks.try_join_next().is_some() {}
@@ -229,16 +230,12 @@ impl<S: ControlService> Session<S> {
                 return Some(self.unadmitted(&id, || error_response(Some(&id), &error)));
             }
         };
-        let config_guard = if method_needs_config_barrier(spec.name) {
-            config_guard.or_else(|| self.service.begin_config_op(spec.name))
-        } else {
-            None
-        };
+        let config_barrier = self.resolve_config_barrier(spec.name, config_barrier);
         let held = envelope
             .params
             .as_ref()
             .map_or(0, |params| params.get().len() as u64);
-        let (request, input) = match self.claim(id, held, config_guard) {
+        let (request, input) = match self.claim(id, held, config_barrier) {
             Ok(admitted) => admitted,
             Err((id, Refusal::Full)) => {
                 let error = ApiError::unavailable("session", "too many requests in flight");
@@ -310,7 +307,7 @@ impl<S: ControlService> Session<S> {
         &self,
         id: String,
         bytes: u64,
-        config_guard: Option<ConfigOpGuard>,
+        config_barrier: Option<ConfigBarrier>,
     ) -> Result<(Request, Input), (String, Refusal)> {
         let token = self.root.child_token();
         {
@@ -332,7 +329,7 @@ impl<S: ControlService> Session<S> {
                 id.clone(),
                 AdmittedRequest {
                     token: token.clone(),
-                    config_guard,
+                    config_barrier,
                 },
             );
             admitted.input = charged;
@@ -349,16 +346,34 @@ impl<S: ControlService> Session<S> {
         Ok((request, input))
     }
 
-    fn take_config_guard(&self, id: &str) -> Result<Option<ConfigOpGuard>, ApiError> {
+    fn resolve_config_barrier(
+        &self,
+        name: &str,
+        barrier: Option<ConfigBarrier>,
+    ) -> Option<ConfigBarrier> {
+        match method_config_barrier(name) {
+            Some(FrameConfigBarrier::Op) => match barrier {
+                Some(barrier @ ConfigBarrier::Op(_)) => Some(barrier),
+                _ => self.service.begin_config_barrier(name),
+            },
+            Some(FrameConfigBarrier::Sync) => match barrier {
+                Some(barrier @ ConfigBarrier::Sync(_)) => Some(barrier),
+                _ => self.service.begin_config_barrier(name),
+            },
+            None => None,
+        }
+    }
+
+    fn take_config_barrier(&self, id: &str) -> Result<Option<ConfigBarrier>, ApiError> {
         let mut admitted = lock(&self.admitted);
         let Some(entry) = admitted.requests.get_mut(id) else {
             return Err(ApiError::cancelled());
         };
         if entry.token.is_cancelled() {
-            entry.config_guard.take();
+            entry.config_barrier.take();
             return Err(ApiError::cancelled());
         }
-        Ok(entry.config_guard.take())
+        Ok(entry.config_barrier.take())
     }
 
     async fn run(self: Arc<Self>, request: Request, call: Call, input: Input) {
@@ -375,13 +390,14 @@ impl<S: ControlService> Session<S> {
         room: usize,
         input: Input,
     ) {
-        let outcome = match self.take_config_guard(&request.id) {
+        let outcome = match self.take_config_barrier(&request.id) {
             Err(error) => Err(error),
-            Ok(guard) => match invoke_with_guard(self.service.clone(), method, params, room, guard)
-            {
-                Some(call) => self.execute(&request, call).await,
-                None => Err(ApiError::unsupported_method(method)),
-            },
+            Ok(barrier) => {
+                match invoke_with_barrier(self.service.clone(), method, params, room, barrier) {
+                    Some(call) => self.execute(&request, call).await,
+                    None => Err(ApiError::unsupported_method(method)),
+                }
+            }
         };
         drop(input);
         self.settle(request, outcome).await;
@@ -462,7 +478,7 @@ impl<S: ControlService> Session<S> {
             && let Some(entry) = lock(&self.admitted).requests.get_mut(&id)
         {
             entry.token.cancel();
-            entry.config_guard.take();
+            entry.config_barrier.take();
         }
     }
 

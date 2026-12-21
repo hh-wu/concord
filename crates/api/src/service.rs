@@ -53,7 +53,7 @@ macro_rules! service_trait {
         pub trait ControlService: Send + Sync + 'static {
             fn info(&self) -> ServiceInfo;
 
-            fn begin_config_op(&self, method: &str) -> Option<crate::ConfigOpGuard> {
+            fn begin_config_barrier(&self, method: &str) -> Option<crate::ConfigBarrier> {
                 let _ = method;
                 None
             }
@@ -66,6 +66,17 @@ macro_rules! service_trait {
                 async move {
                     let _guard = guard;
                     self.config_apply(params).await
+                }
+            }
+
+            fn config_sync_at(
+                &self,
+                params: Empty,
+                point: Option<crate::ConfigSyncPoint>,
+            ) -> impl Future<Output = Result<Empty, ApiError>> + Send {
+                async move {
+                    let _ = point;
+                    self.config_sync(params).await
                 }
             }
 

@@ -30,8 +30,13 @@ mod proxy;
 mod tests;
 mod tun;
 
-pub use concord_engine::ConfigOpGuard;
+pub use concord_engine::{ConfigOpGuard, ConfigSyncPoint};
 pub use config::Reload;
+
+pub enum ConfigBarrier {
+    Op(ConfigOpGuard),
+    Sync(ConfigSyncPoint),
+}
 
 /// What the process that embeds the core knows and the core cannot find out.
 #[derive(Clone, Debug, Default)]
@@ -359,9 +364,14 @@ macro_rules! control_service {
                 Control::info(self)
             }
 
-            fn begin_config_op(&self, method: &str) -> Option<ConfigOpGuard> {
-                matches!(method, "config.apply" | "config.patch" | "core.init")
-                    .then(|| self.engine.begin_config_sync_barrier())
+            fn begin_config_barrier(&self, method: &str) -> Option<ConfigBarrier> {
+                match method {
+                    "config.apply" | "config.patch" | "core.init" => {
+                        Some(ConfigBarrier::Op(self.engine.begin_config_sync_barrier()))
+                    }
+                    "config.sync" => Some(ConfigBarrier::Sync(self.engine.config_sync_point())),
+                    _ => None,
+                }
             }
 
             fn config_apply_guarded(
@@ -371,6 +381,14 @@ macro_rules! control_service {
             ) -> impl Future<Output = Result<concord_proto::types::ConfigApplyResult, ApiError>> + Send
             {
                 Control::config_apply_guarded(self, params, guard)
+            }
+
+            fn config_sync_at(
+                &self,
+                params: concord_proto::types::Empty,
+                point: Option<ConfigSyncPoint>,
+            ) -> impl Future<Output = Result<concord_proto::types::Empty, ApiError>> + Send {
+                Control::config_sync_at(self, params, point)
             }
 
             $( method!(forward, $kind, $fun, $params, $result, $event); )*
