@@ -359,6 +359,20 @@ macro_rules! control_service {
                 Control::info(self)
             }
 
+            fn begin_config_op(&self, method: &str) -> Option<ConfigOpGuard> {
+                matches!(method, "config.apply" | "config.patch" | "core.init")
+                    .then(|| self.engine.begin_config_sync_barrier())
+            }
+
+            fn config_apply_guarded(
+                &self,
+                params: concord_proto::types::ConfigApplyParams,
+                guard: Option<ConfigOpGuard>,
+            ) -> impl Future<Output = Result<concord_proto::types::ConfigApplyResult, ApiError>> + Send
+            {
+                Control::config_apply_guarded(self, params, guard)
+            }
+
             $( method!(forward, $kind, $fun, $params, $result, $event); )*
         }
     };

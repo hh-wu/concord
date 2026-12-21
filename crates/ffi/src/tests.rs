@@ -704,3 +704,168 @@ fn two_independent_rpc_sessions_order_config_sync_across_pre_admission_apply_and
     local_hub.close(native_s);
     runtime.block_on(engine.shutdown());
 }
+
+#[test]
+fn config_sync_waits_for_earlier_apply_queued_before_engine_dispatch() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let entered = runtime.enter();
+    let bus = EventBus::new();
+    let engine = Engine::new(EngineConfig {
+        sink: bus.clone(),
+        android: true,
+        platform: Arc::new(NativePlatform::new()),
+    });
+    let control = Control::new(engine.clone(), bus.clone(), ControlOptions::default());
+    let server = Arc::new(Server::new(control));
+    drop(entered);
+    let local_hub = Hub::new(runtime.handle().clone(), server);
+
+    let open_session = |hub: &Arc<Hub>| -> (u64, Inbox<Vec<u8>>) {
+        let (sender, inbox) = channel();
+        let tap = Tap {
+            sender,
+            alive: Arc::new(AtomicBool::new(true)),
+            released: Arc::new(AtomicUsize::new(0)),
+        };
+        let id = hub.open(Box::new(tap));
+        assert_ne!(id, 0);
+        let hello = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "core.hello",
+            "params": {"protocol": {"min": 1, "max": 1}, "client": {"name": "test", "version": "0"}}
+        })
+        .to_string()
+        .into_bytes();
+        assert!(hub.send(id, &hello));
+        let reply: Value = serde_json::from_slice(&inbox.recv_timeout(WAIT).unwrap()).unwrap();
+        assert!(reply.get("result").is_some(), "{reply}");
+        (id, inbox)
+    };
+    let send_rpc = |hub: &Arc<Hub>, session: u64, id: u64, method: &str, params: Value| {
+        let bytes = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+            .to_string()
+            .into_bytes();
+        assert!(hub.send(session, &bytes));
+    };
+    let send_cancel = |hub: &Arc<Hub>, session: u64, id: u64| {
+        let bytes = json!({"jsonrpc": "2.0", "method": "$/cancel", "params": {"id": id}})
+            .to_string()
+            .into_bytes();
+        assert!(hub.send(session, &bytes));
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    let config_path = home.path().join("config.yaml");
+    let config_a = "mixed-port: 0\nmode: rule\nrules:\n  - MATCH,DIRECT\n";
+    std::fs::write(&config_path, config_a).unwrap();
+    let profile_b_path = home.path().join("profile-b.yaml");
+    std::fs::write(&profile_b_path, "proxies: []\nrules:\n  - MATCH,DIRECT\n").unwrap();
+
+    let (flutter_s, flutter_rx) = open_session(&local_hub);
+    let (native_s, native_rx) = open_session(&local_hub);
+
+    send_rpc(
+        &local_hub,
+        flutter_s,
+        2,
+        "core.init",
+        json!({"home": home.path().to_str().unwrap(), "version": 0}),
+    );
+    let init_reply: Value =
+        serde_json::from_slice(&flutter_rx.recv_timeout(WAIT).unwrap()).unwrap();
+    assert!(init_reply.get("result").is_some(), "{init_reply}");
+
+    let merged_b = json!({
+        "profile": {"path": profile_b_path.to_str().unwrap()},
+        "overlay": {"mixed-port": 0, "mode": "direct"}
+    });
+
+    // Sub-case A: B is accepted and queued behind A before engine dispatch, then commits.
+    let (entered_a, resume_a) = engine.pause_next_before_admitted();
+    send_rpc(&local_hub, flutter_s, 30, "config.apply", json!({}));
+    runtime.block_on(async {
+        tokio::time::timeout(WAIT, entered_a)
+            .await
+            .unwrap()
+            .unwrap();
+    });
+
+    send_rpc(&local_hub, flutter_s, 31, "config.apply", merged_b.clone());
+    send_rpc(&local_hub, native_s, 100, "config.sync", json!({}));
+    assert!(
+        native_rx.recv_timeout(Duration::from_millis(40)).is_err(),
+        "config.sync must wait while earlier session applies are active"
+    );
+
+    let (entered_b, resume_b) = engine.pause_next_before_admitted();
+    resume_a.send(()).unwrap();
+    let reply_a: Value = serde_json::from_slice(&flutter_rx.recv_timeout(WAIT).unwrap()).unwrap();
+    assert_eq!(reply_a["id"], 30, "{reply_a}");
+    assert!(reply_a.get("result").is_some(), "{reply_a}");
+    runtime.block_on(async {
+        tokio::time::timeout(WAIT, entered_b)
+            .await
+            .unwrap()
+            .unwrap();
+    });
+    assert!(
+        native_rx.recv_timeout(Duration::from_millis(40)).is_err(),
+        "config.sync must still wait for apply B that was queued before engine dispatch"
+    );
+
+    resume_b.send(()).unwrap();
+    let reply_b: Value = serde_json::from_slice(&flutter_rx.recv_timeout(WAIT).unwrap()).unwrap();
+    assert_eq!(reply_b["id"], 31, "{reply_b}");
+    assert!(reply_b.get("result").is_some(), "{reply_b}");
+    let sync_reply: Value = serde_json::from_slice(&native_rx.recv_timeout(WAIT).unwrap()).unwrap();
+    assert_eq!(sync_reply["id"], 100, "{sync_reply}");
+    assert!(sync_reply.get("result").is_some(), "{sync_reply}");
+    assert!(
+        std::fs::read_to_string(&config_path)
+            .unwrap()
+            .contains("direct")
+    );
+
+    // Sub-case B: B is queued before engine dispatch, then cancelled before dispatch.
+    std::fs::write(&config_path, config_a).unwrap();
+    let (entered_a2, resume_a2) = engine.pause_next_before_admitted();
+    send_rpc(&local_hub, flutter_s, 40, "config.apply", json!({}));
+    runtime.block_on(async {
+        tokio::time::timeout(WAIT, entered_a2)
+            .await
+            .unwrap()
+            .unwrap();
+    });
+
+    send_rpc(&local_hub, flutter_s, 41, "config.apply", merged_b);
+    send_rpc(&local_hub, native_s, 101, "config.sync", json!({}));
+    assert!(native_rx.recv_timeout(Duration::from_millis(40)).is_err());
+
+    send_cancel(&local_hub, flutter_s, 41);
+    resume_a2.send(()).unwrap();
+    let reply_a2: Value = serde_json::from_slice(&flutter_rx.recv_timeout(WAIT).unwrap()).unwrap();
+    assert_eq!(reply_a2["id"], 40, "{reply_a2}");
+    assert!(reply_a2.get("result").is_some(), "{reply_a2}");
+    let reply_b2: Value = serde_json::from_slice(&flutter_rx.recv_timeout(WAIT).unwrap()).unwrap();
+    assert_eq!(reply_b2["id"], 41, "{reply_b2}");
+    assert_eq!(reply_b2["error"]["data"]["kind"], "cancelled", "{reply_b2}");
+    let sync_reply2: Value =
+        serde_json::from_slice(&native_rx.recv_timeout(WAIT).unwrap()).unwrap();
+    assert_eq!(sync_reply2["id"], 101, "{sync_reply2}");
+    assert!(sync_reply2.get("result").is_some(), "{sync_reply2}");
+    assert!(
+        std::fs::read_to_string(&config_path)
+            .unwrap()
+            .contains("rule"),
+        "cancelled queued apply must never run or overwrite config.yaml"
+    );
+
+    local_hub.close(flutter_s);
+    local_hub.close(native_s);
+    runtime.block_on(engine.shutdown());
+}

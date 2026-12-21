@@ -10,5 +10,5 @@ mod server;
 mod session;
 
 pub use channel::{Incoming, MessageChannel, MessageReader, MessageWriter, SendError};
-pub use envelope::{error_response, notification};
+pub use envelope::{error_response, frame_needs_config_barrier, notification};
 pub use server::{Server, ServerConfig};

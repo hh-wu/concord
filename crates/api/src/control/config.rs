@@ -4,9 +4,9 @@ use concord_common::mesh::InboundPorts;
 use concord_common::sync::lock;
 use concord_common::{CoreOptions, Origin};
 use concord_engine::{
-    ControllerCors, Failure, General, IpCidr, LifeTicket, OnCommitted, Outcome, PeerAdmission,
-    ProfileSource, SetupRequest, TunPatch as EngineTunPatch, UpdateRequest, inbound_table,
-    is_geox_key, ops,
+    ConfigOpGuard, ControllerCors, Failure, General, IpCidr, LifeTicket, OnCommitted, Outcome,
+    PeerAdmission, ProfileSource, SetupRequest, TunPatch as EngineTunPatch, UpdateRequest,
+    inbound_table, is_geox_key, ops,
 };
 use concord_proto::ApiError;
 use concord_proto::types::*;
@@ -110,6 +110,7 @@ impl Control {
                 "the host owns the profile",
             ));
         }
+        let config_op = Some(self.engine.begin_config_sync_barrier());
         let started = lock(&self.profile_source).clone();
         let source = match reload {
             Reload::Text(text) => ProfileSource::Text(text.into_bytes()),
@@ -148,14 +149,31 @@ impl Control {
             loads,
             keep_listener_settings: !force,
         };
-        self.config_apply_with(ticket, origin, source, params, profile_error, apply)
-            .await
+        self.config_apply_with(
+            ticket,
+            origin,
+            source,
+            params,
+            profile_error,
+            apply,
+            config_op,
+        )
+        .await
     }
 
     pub async fn config_apply_as(
         &self,
         origin: Origin,
+        params: ConfigApplyParams,
+    ) -> Result<ConfigApplyResult, ApiError> {
+        self.config_apply_as_guarded(origin, params, None).await
+    }
+
+    async fn config_apply_as_guarded(
+        &self,
+        origin: Origin,
         mut params: ConfigApplyParams,
+        config_op: Option<ConfigOpGuard>,
     ) -> Result<ConfigApplyResult, ApiError> {
         let ticket = self.life_ticket()?;
         let source = match (params.profile.take(), params.overlay.take()) {
@@ -174,10 +192,11 @@ impl Control {
             (None, None) => ProfileSource::Working,
         };
         let apply = Apply::default();
-        self.config_apply_with(ticket, origin, source, params, core_error, apply)
+        self.config_apply_with(ticket, origin, source, params, core_error, apply, config_op)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn config_apply_with(
         &self,
         ticket: LifeTicket,
@@ -186,6 +205,7 @@ impl Control {
         params: ConfigApplyParams,
         error: impl FnOnce(Failure) -> ApiError,
         apply: Apply,
+        config_op: Option<ConfigOpGuard>,
     ) -> Result<ConfigApplyResult, ApiError> {
         let loads = apply.loads;
         self.require_initialized()?;
@@ -199,7 +219,7 @@ impl Control {
         };
         let warnings = self
             .engine
-            .setup_admitting(
+            .setup_admitting_with_guard(
                 ticket,
                 origin,
                 SetupRequest {
@@ -210,6 +230,7 @@ impl Control {
                 host_credential,
                 Some(self.on_committed(ticket, host, loads)),
                 admission,
+                config_op,
             )
             .await
             .map_err(error)?;
@@ -384,6 +405,15 @@ impl Control {
         params: ConfigApplyParams,
     ) -> Result<ConfigApplyResult, ApiError> {
         self.config_apply_as(Origin::Host, params).await
+    }
+
+    pub(super) async fn config_apply_guarded(
+        &self,
+        params: ConfigApplyParams,
+        guard: Option<ConfigOpGuard>,
+    ) -> Result<ConfigApplyResult, ApiError> {
+        self.config_apply_as_guarded(Origin::Host, params, guard)
+            .await
     }
 
     pub(super) async fn config_sync(&self, _params: Empty) -> Result<Empty, ApiError> {

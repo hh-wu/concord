@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
-use concord_api::{ControlService, Delivery};
+use concord_api::{ConfigOpGuard, ControlService, Delivery};
 use concord_proto::ApiError;
-use concord_proto::types::WatchOptions;
+use concord_proto::types::{ConfigApplyParams, WatchOptions};
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use futures_util::stream::BoxStream;
@@ -126,3 +126,27 @@ macro_rules! invoke_table {
 }
 
 concord_proto::with_methods!(invoke_table);
+
+pub fn invoke_with_guard<S: ControlService>(
+    service: Arc<S>,
+    name: &str,
+    raw: Option<Box<RawValue>>,
+    room: usize,
+    guard: Option<ConfigOpGuard>,
+) -> Option<Call> {
+    if name == "config.apply" {
+        return Some(Box::pin(async move {
+            let params: ConfigApplyParams = decode(raw.as_deref())?;
+            let result = service.config_apply_guarded(params, guard).await?;
+            Ok(Reply::Unary(encode(&result)?))
+        }));
+    }
+    let call = invoke(service, name, raw, room)?;
+    Some(match guard {
+        Some(guard) => Box::pin(async move {
+            let _guard = guard;
+            call.await
+        }),
+        None => call,
+    })
+}

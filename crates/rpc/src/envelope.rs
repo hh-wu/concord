@@ -17,6 +17,28 @@ pub struct Envelope {
     pub params: Option<Box<RawValue>>,
 }
 
+#[derive(Deserialize)]
+struct MethodPeek<'a> {
+    #[serde(default)]
+    id: Option<serde::de::IgnoredAny>,
+    #[serde(default, borrow)]
+    method: Option<Cow<'a, str>>,
+}
+
+pub(crate) fn method_needs_config_barrier(name: &str) -> bool {
+    matches!(name, "config.apply" | "config.patch" | "core.init")
+}
+
+pub fn frame_needs_config_barrier(message: &[u8]) -> bool {
+    serde_json::from_slice::<MethodPeek<'_>>(message).is_ok_and(|peek| {
+        peek.id.is_some()
+            && peek
+                .method
+                .as_deref()
+                .is_some_and(method_needs_config_barrier)
+    })
+}
+
 fn id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
     let raw = Option::<Box<RawValue>>::deserialize(deserializer)?;
     Ok(raw.map(|raw| id_key(raw.get())))

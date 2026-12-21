@@ -510,7 +510,30 @@ impl Engine {
         on_committed: Option<OnCommitted>,
         admission: PeerAdmission,
     ) -> Result<Vec<crate::views::WarningView>, Failure> {
-        let config_op = self.config_ops.begin();
+        self.setup_admitting_with_guard(
+            ticket,
+            origin,
+            request,
+            host_credential,
+            on_committed,
+            admission,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn setup_admitting_with_guard(
+        self: &Arc<Self>,
+        ticket: LifeTicket,
+        origin: Origin,
+        request: SetupRequest,
+        host_credential: Option<String>,
+        on_committed: Option<OnCommitted>,
+        admission: PeerAdmission,
+        config_op: Option<ConfigOpGuard>,
+    ) -> Result<Vec<crate::views::WarningView>, Failure> {
+        let config_op = config_op.unwrap_or_else(|| self.config_ops.begin());
         let (source, read_in) = self.read_source(ticket, request.source).await?;
         #[cfg(any(test, feature = "test-support"))]
         self.pause_before_admitted().await;

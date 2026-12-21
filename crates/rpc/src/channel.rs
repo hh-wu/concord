@@ -24,6 +24,10 @@ pub enum SendError {
 pub trait MessageReader: Send + 'static {
     /// `None` is a clean close by the peer.
     fn recv(&mut self) -> impl Future<Output = io::Result<Option<Incoming>>> + Send;
+
+    fn take_config_guard(&mut self) -> Option<concord_api::ConfigOpGuard> {
+        None
+    }
 }
 
 pub trait MessageWriter: Send + 'static {

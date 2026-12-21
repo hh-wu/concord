@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use concord_api::ControlService;
+use concord_api::{ConfigOpGuard, ControlService};
 use concord_common::sync::lock;
 use concord_proto::types::{HelloParams, HelloResult, Limits};
 use concord_proto::{
@@ -20,8 +20,10 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
-use crate::dispatch::{Call, Reply, StreamReply, decode, invoke};
-use crate::envelope::{Envelope, error_response, id_key, reply_within, result_room};
+use crate::dispatch::{Call, Reply, StreamReply, decode, invoke, invoke_with_guard};
+use crate::envelope::{
+    Envelope, error_response, id_key, method_needs_config_barrier, reply_within, result_room,
+};
 use crate::pump::Pump;
 use crate::server::ServerConfig;
 
@@ -29,11 +31,16 @@ type SerialJob = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 const MAX_INFLIGHT: usize = 200;
 
+struct AdmittedRequest {
+    token: CancellationToken,
+    config_guard: Option<ConfigOpGuard>,
+}
+
 /// A session's admitted requests, each from admission until its final reply is in the
 /// outbox or its stream ends, and the parameter bytes they still hold.
 #[derive(Default)]
 struct Admitted {
-    requests: HashMap<String, CancellationToken>,
+    requests: HashMap<String, AdmittedRequest>,
     input: u64,
 }
 
@@ -115,6 +122,9 @@ impl<S: ControlService> Session<S> {
 
     pub fn close(&self) {
         self.root.cancel();
+        for entry in lock(&self.admitted).requests.values_mut() {
+            entry.config_guard.take();
+        }
     }
 
     /// Sends the answer to request `id`. One above the reply limit goes out as
@@ -156,9 +166,19 @@ impl<S: ControlService> Session<S> {
     /// Reads one message. A request is run, queued or started according to its
     /// `Exec`; the notifications `$/cancel` and `$/credit` act at once. Returns the
     /// answer to a message refused before it was admitted, for `refuse`.
+    #[cfg(test)]
     pub fn handle(
         self: &Arc<Self>,
         bytes: &[u8],
+        tasks: &mut tokio::task::JoinSet<()>,
+    ) -> Option<Vec<u8>> {
+        self.handle_with_guard(bytes, None, tasks)
+    }
+
+    pub fn handle_with_guard(
+        self: &Arc<Self>,
+        bytes: &[u8],
+        config_guard: Option<ConfigOpGuard>,
         tasks: &mut tokio::task::JoinSet<()>,
     ) -> Option<Vec<u8>> {
         while tasks.try_join_next().is_some() {}
@@ -209,11 +229,16 @@ impl<S: ControlService> Session<S> {
                 return Some(self.unadmitted(&id, || error_response(Some(&id), &error)));
             }
         };
+        let config_guard = if method_needs_config_barrier(spec.name) {
+            config_guard.or_else(|| self.service.begin_config_op(spec.name))
+        } else {
+            None
+        };
         let held = envelope
             .params
             .as_ref()
             .map_or(0, |params| params.get().len() as u64);
-        let (request, input) = match self.claim(id, held) {
+        let (request, input) = match self.claim(id, held, config_guard) {
             Ok(admitted) => admitted,
             Err((id, Refusal::Full)) => {
                 let error = ApiError::unavailable("session", "too many requests in flight");
@@ -232,6 +257,16 @@ impl<S: ControlService> Session<S> {
         // A sized method splits its answer into batches, which stay as small as a request.
         let batch = self.limits.max_message.min(self.limits.max_reply);
         let room = result_room(&request.id, batch);
+        if spec.exec == concord_proto::Exec::Serial {
+            let _ = self.serial.send(Box::pin(session.run_serial(
+                request,
+                spec.name,
+                envelope.params,
+                room,
+                input,
+            )));
+            return None;
+        }
         let Some(call) = invoke(self.service.clone(), name, envelope.params, room) else {
             drop(input);
             let error = ApiError::unsupported_method(name);
@@ -252,11 +287,7 @@ impl<S: ControlService> Session<S> {
                     }
                 }
             }
-            concord_proto::Exec::Serial => {
-                let _ = self
-                    .serial
-                    .send(Box::pin(session.run(request, call, input)));
-            }
+            concord_proto::Exec::Serial => unreachable!(),
             concord_proto::Exec::Concurrent => {
                 tasks.spawn(session.run(request, call, input));
             }
@@ -275,7 +306,12 @@ impl<S: ControlService> Session<S> {
     }
 
     /// Takes a slot and the parameter bytes for a request whose id is not in flight.
-    fn claim(&self, id: String, bytes: u64) -> Result<(Request, Input), (String, Refusal)> {
+    fn claim(
+        &self,
+        id: String,
+        bytes: u64,
+        config_guard: Option<ConfigOpGuard>,
+    ) -> Result<(Request, Input), (String, Refusal)> {
         let token = self.root.child_token();
         {
             let mut admitted = lock(&self.admitted);
@@ -292,7 +328,13 @@ impl<S: ControlService> Session<S> {
             if admitted.requests.len() >= MAX_INFLIGHT {
                 return Err((id, Refusal::Full));
             }
-            admitted.requests.insert(id.clone(), token.clone());
+            admitted.requests.insert(
+                id.clone(),
+                AdmittedRequest {
+                    token: token.clone(),
+                    config_guard,
+                },
+            );
             admitted.input = charged;
         }
         let input = Input {
@@ -307,8 +349,40 @@ impl<S: ControlService> Session<S> {
         Ok((request, input))
     }
 
+    fn take_config_guard(&self, id: &str) -> Result<Option<ConfigOpGuard>, ApiError> {
+        let mut admitted = lock(&self.admitted);
+        let Some(entry) = admitted.requests.get_mut(id) else {
+            return Err(ApiError::cancelled());
+        };
+        if entry.token.is_cancelled() {
+            entry.config_guard.take();
+            return Err(ApiError::cancelled());
+        }
+        Ok(entry.config_guard.take())
+    }
+
     async fn run(self: Arc<Self>, request: Request, call: Call, input: Input) {
         let outcome = self.execute(&request, call).await;
+        drop(input);
+        self.settle(request, outcome).await;
+    }
+
+    async fn run_serial(
+        self: Arc<Self>,
+        request: Request,
+        method: &'static str,
+        params: Option<Box<RawValue>>,
+        room: usize,
+        input: Input,
+    ) {
+        let outcome = match self.take_config_guard(&request.id) {
+            Err(error) => Err(error),
+            Ok(guard) => match invoke_with_guard(self.service.clone(), method, params, room, guard)
+            {
+                Some(call) => self.execute(&request, call).await,
+                None => Err(ApiError::unsupported_method(method)),
+            },
+        };
         drop(input);
         self.settle(request, outcome).await;
     }
@@ -385,9 +459,10 @@ impl<S: ControlService> Session<S> {
             Some(id_key(named.get("id")?.get()))
         });
         if let Some(id) = id
-            && let Some(token) = lock(&self.admitted).requests.get(&id)
+            && let Some(entry) = lock(&self.admitted).requests.get_mut(&id)
         {
-            token.cancel();
+            entry.token.cancel();
+            entry.config_guard.take();
         }
     }
 

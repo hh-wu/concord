@@ -5,9 +5,12 @@ use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use concord_api::Control;
+use concord_api::{ConfigOpGuard, Control};
 use concord_common::sync::lock;
-use concord_rpc::{Incoming, MessageChannel, MessageReader, MessageWriter, SendError, Server};
+use concord_rpc::{
+    Incoming, MessageChannel, MessageReader, MessageWriter, SendError, Server,
+    frame_needs_config_barrier,
+};
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
 
@@ -17,7 +20,15 @@ pub trait Receiver: Send + 'static {
     fn deliver(&mut self, message: Vec<u8>) -> bool;
 }
 
-struct HostReader(mpsc::UnboundedReceiver<Incoming>);
+struct HostFrame {
+    incoming: Incoming,
+    guard: Option<ConfigOpGuard>,
+}
+
+struct HostReader {
+    input: mpsc::UnboundedReceiver<HostFrame>,
+    pending_guard: Option<ConfigOpGuard>,
+}
 
 struct HostWriter {
     id: u64,
@@ -26,13 +37,22 @@ struct HostWriter {
 
 struct HostChannel {
     id: u64,
-    input: mpsc::UnboundedReceiver<Incoming>,
+    input: mpsc::UnboundedReceiver<HostFrame>,
     receiver: Box<dyn Receiver>,
 }
 
 impl MessageReader for HostReader {
     async fn recv(&mut self) -> io::Result<Option<Incoming>> {
-        Ok(self.0.recv().await)
+        self.pending_guard = None;
+        let Some(frame) = self.input.recv().await else {
+            return Ok(None);
+        };
+        self.pending_guard = frame.guard;
+        Ok(Some(frame.incoming))
+    }
+
+    fn take_config_guard(&mut self) -> Option<ConfigOpGuard> {
+        self.pending_guard.take()
     }
 }
 
@@ -56,7 +76,10 @@ impl MessageChannel for HostChannel {
 
     fn split(self) -> (HostReader, HostWriter) {
         (
-            HostReader(self.input),
+            HostReader {
+                input: self.input,
+                pending_guard: None,
+            },
             HostWriter {
                 id: self.id,
                 receiver: self.receiver,
@@ -73,11 +96,11 @@ fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// until its host closes it or its receiver reports the host gone.
 struct ClosingState {
     ended: bool,
-    guard: Option<concord_api::ConfigOpGuard>,
+    guard: Option<ConfigOpGuard>,
 }
 
 struct SessionEntry {
-    input: mpsc::UnboundedSender<Incoming>,
+    input: mpsc::UnboundedSender<HostFrame>,
     closing: Arc<Mutex<ClosingState>>,
 }
 
@@ -136,19 +159,22 @@ impl Hub {
     /// One complete message. `false` when the session is gone. A message above the server's
     /// limit is not copied: the session answers it `payload_too_large`, as the IPC framing does.
     pub fn send(&self, session: u64, message: &[u8]) -> bool {
-        let Some(input) = locked(&self.sessions)
-            .get(&session)
-            .map(|entry| entry.input.clone())
-        else {
+        let len = message.len() as u64;
+        let (incoming, needs_barrier) = if len > self.server.max_message() {
+            (Incoming::Oversized { len }, false)
+        } else {
+            (
+                Incoming::Message(message.to_vec()),
+                frame_needs_config_barrier(message),
+            )
+        };
+        let sessions = locked(&self.sessions);
+        let Some(entry) = sessions.get(&session) else {
             return false;
         };
-        let len = message.len() as u64;
-        let incoming = if len > self.server.max_message() {
-            Incoming::Oversized { len }
-        } else {
-            Incoming::Message(message.to_vec())
-        };
-        input.send(incoming).is_ok()
+        let guard =
+            needs_barrier.then(|| self.server.service().engine().begin_config_sync_barrier());
+        entry.input.send(HostFrame { incoming, guard }).is_ok()
     }
 
     /// Ends the session, cancelling everything it started. Closing twice is harmless.

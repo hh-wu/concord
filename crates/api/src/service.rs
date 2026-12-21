@@ -53,6 +53,22 @@ macro_rules! service_trait {
         pub trait ControlService: Send + Sync + 'static {
             fn info(&self) -> ServiceInfo;
 
+            fn begin_config_op(&self, method: &str) -> Option<crate::ConfigOpGuard> {
+                let _ = method;
+                None
+            }
+
+            fn config_apply_guarded(
+                &self,
+                params: ConfigApplyParams,
+                guard: Option<crate::ConfigOpGuard>,
+            ) -> impl Future<Output = Result<ConfigApplyResult, ApiError>> + Send {
+                async move {
+                    let _guard = guard;
+                    self.config_apply(params).await
+                }
+            }
+
             $( service_fn!($kind, $fun, $name, $params, $result, $event); )*
         }
     };

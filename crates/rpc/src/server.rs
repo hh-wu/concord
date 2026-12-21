@@ -120,7 +120,8 @@ impl<S: ControlService> Server<S> {
             };
             match received {
                 Ok(Some(Incoming::Message(bytes))) => {
-                    if let Some(reply) = session.handle(&bytes, &mut tasks) {
+                    let guard = reader.take_config_guard();
+                    if let Some(reply) = session.handle_with_guard(&bytes, guard, &mut tasks) {
                         session.refuse(reply);
                     }
                 }
