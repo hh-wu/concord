@@ -4,7 +4,7 @@ use concord_common::BoxStream;
 use super::lifecycle::{
     GateOutbound, quic_dispatcher, test_runtime_with_profile, test_runtime_with_sniffer,
 };
-use super::nat::{FlowSlot, SniffGuard};
+use super::nat::{FlowSlot, MAX_PENDING_SNIFF, SniffGuard};
 use super::*;
 use crate::intercept::{ConnInterceptor, InterceptFlow, Offer};
 use crate::sniff::testdata::QUIC_NGINX;
@@ -389,6 +389,11 @@ async fn concurrent_pending_creation_and_ordinary_admission_maintain_max_flows()
     });
 
     assert_eq!(
+        pending.len(),
+        64,
+        "all 64 eligible pending flows must be admitted"
+    );
+    assert_eq!(
         inner.nat.flows.len(),
         MAX_FLOWS + pending.len(),
         "ordinary admissions must still evict up to MAX_FLOWS live flows"
@@ -399,6 +404,130 @@ async fn concurrent_pending_creation_and_ordinary_admission_maintain_max_flows()
     }
     assert_eq!(inner.nat.flows.len(), MAX_FLOWS);
     assert_eq!(inner.nat.pending_sniff_count(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_sniff_capacity_ceiling_and_lifecycle_transitions() {
+    let (_tunnel, inner) = inner();
+    let oldest_live = FlowId {
+        src: SocketAddr::from(([10, 12, 0, 0], 1000)),
+        conn: 0,
+        dst: Address::Socket(SocketAddr::from(([198, 51, 100, 10], 443))),
+    };
+    let _ = inner
+        .nat
+        .get_or_create_flow(oldest_live.clone(), || Flow::new(10, SniffState::Idle));
+    for i in 1..MAX_FLOWS {
+        let id = FlowId {
+            src: SocketAddr::from(([10, 12, (i >> 8) as u8, (i & 0xff) as u8], 1000)),
+            conn: i as u64,
+            dst: Address::Socket(SocketAddr::from(([198, 51, 100, 10], 443))),
+        };
+        let _ = inner
+            .nat
+            .get_or_create_flow(id, || Flow::new(20, SniffState::Idle));
+    }
+    assert_eq!(inner.nat.flows.len(), MAX_FLOWS);
+
+    let pending_id = |n: usize| FlowId {
+        src: SocketAddr::from(([10, 13, (n >> 8) as u8, (n & 0xff) as u8], 2000)),
+        conn: n as u64,
+        dst: Address::Socket(SocketAddr::from(([198, 51, 100, 11], 443))),
+    };
+    let mut pending = Vec::with_capacity(MAX_PENDING_SNIFF);
+    for n in 0..MAX_PENDING_SNIFF {
+        let tick = if n == 0 { 0 } else { 50 };
+        let id = pending_id(n);
+        let Some(FlowSlot::Created(flow)) = inner
+            .nat
+            .get_or_create_pending_flow(id.clone(), || Flow::new(tick, SniffState::Idle))
+        else {
+            panic!("pending entry {} must be admitted", n + 1);
+        };
+        pending.push((id, flow));
+    }
+    assert_eq!(inner.nat.pending_sniff_count(), MAX_PENDING_SNIFF);
+    assert_eq!(inner.nat.flows.len(), MAX_FLOWS + MAX_PENDING_SNIFF);
+
+    assert!(
+        inner
+            .nat
+            .get_or_create_pending_flow(pending_id(MAX_PENDING_SNIFF), || {
+                Flow::new(50, SniffState::Idle)
+            })
+            .is_none(),
+        "257th pending flow must be refused at MAX_PENDING_SNIFF"
+    );
+    assert_eq!(inner.nat.pending_sniff_count(), MAX_PENDING_SNIFF);
+    assert_eq!(inner.nat.flows.len(), MAX_FLOWS + MAX_PENDING_SNIFF);
+    assert!(inner.nat.flows.contains_key(&oldest_live));
+
+    let dup = inner
+        .nat
+        .get_or_create_pending_flow(pending[0].0.clone(), || Flow::new(50, SniffState::Idle));
+    assert!(
+        matches!(dup, Some(FlowSlot::Existing(ref existing)) if Arc::ptr_eq(existing, &pending[0].1))
+    );
+    assert_eq!(inner.nat.pending_sniff_count(), MAX_PENDING_SNIFF);
+
+    let expired = inner.nat.expire_idle_flows(60, 60);
+    assert_eq!(expired.len(), 1);
+    pending.remove(0);
+    assert_eq!(inner.nat.pending_sniff_count(), MAX_PENDING_SNIFF - 1);
+
+    let replacement_id = pending_id(MAX_PENDING_SNIFF);
+    let Some(FlowSlot::Created(replacement_flow)) = inner
+        .nat
+        .get_or_create_pending_flow(replacement_id.clone(), || Flow::new(50, SniffState::Idle))
+    else {
+        panic!("one pending admission must succeed after one pending expiry");
+    };
+    pending.push((replacement_id, replacement_flow));
+    assert_eq!(inner.nat.pending_sniff_count(), MAX_PENDING_SNIFF);
+    assert!(
+        inner
+            .nat
+            .get_or_create_pending_flow(pending_id(MAX_PENDING_SNIFF + 1), || {
+                Flow::new(50, SniffState::Idle)
+            })
+            .is_none()
+    );
+
+    let (rejected_id, rejected_flow) = pending.pop().unwrap();
+    {
+        let mut guard = SniffGuard::new(&inner.nat, Some(&*rejected_flow));
+        inner
+            .nat
+            .retire_pending_flow(&rejected_id, &rejected_flow, &mut guard);
+    }
+    assert_eq!(inner.nat.pending_sniff_count(), MAX_PENDING_SNIFF - 1);
+
+    let (admitted_id, admitted_flow) = pending.pop().unwrap();
+    {
+        let mut guard = SniffGuard::new(&inner.nat, Some(&*admitted_flow));
+        assert!(
+            inner
+                .nat
+                .admit_sniffed(&admitted_id, &admitted_flow, &mut guard)
+        );
+    }
+    assert_eq!(inner.nat.pending_sniff_count(), MAX_PENDING_SNIFF - 2);
+    assert!(inner.nat.flows.contains_key(&admitted_id));
+    assert!(
+        !inner.nat.flows.contains_key(&oldest_live),
+        "accepting a pending flow into a full live table must retire one eligible live victim"
+    );
+    assert_eq!(
+        inner.nat.flows.len(),
+        MAX_FLOWS + inner.nat.pending_sniff_count()
+    );
+
+    for (id, flow) in &pending {
+        let mut guard = SniffGuard::new(&inner.nat, Some(&**flow));
+        inner.nat.retire_pending_flow(id, flow, &mut guard);
+    }
+    assert_eq!(inner.nat.pending_sniff_count(), 0);
+    assert_eq!(inner.nat.flows.len(), MAX_FLOWS);
 }
 
 #[tokio::test(start_paused = true)]

@@ -699,19 +699,18 @@ fn two_inserts_at_once_take_only_the_one_flow_over_the_cap() {
     }
     let queue = lock(&nat.recency);
     let new = [MAX_FLOWS - 1, MAX_FLOWS];
-    let ready = std::sync::Barrier::new(3);
+    let ready = Arc::new(std::sync::Barrier::new(3));
+    *lock(&nat.before_recency_lock) = Some(ready.clone());
 
     std::thread::scope(|scope| {
         for n in new {
             let nat = &nat;
-            let ready = &ready;
             scope.spawn(move || {
-                ready.wait();
                 let _ = nat.get_or_create_flow(id_of(n), || Flow::new(0, SniffState::Idle));
             });
         }
         ready.wait();
-        std::thread::sleep(Duration::from_millis(20));
+        *lock(&nat.before_recency_lock) = None;
         drop(queue);
     });
 

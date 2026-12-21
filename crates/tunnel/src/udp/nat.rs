@@ -6,7 +6,7 @@ use tokio::task::coop::consume_budget;
 use super::session::{aborted, dispatch, send};
 use super::*;
 
-const MAX_PENDING_SNIFF: usize = 256;
+pub(super) const MAX_PENDING_SNIFF: usize = 256;
 
 pub(super) enum FlowSlot {
     Created(Arc<Flow>),
@@ -75,6 +75,8 @@ pub(crate) struct UdpNat {
     pub(super) before_rejected_retire: Mutex<Option<Arc<RetirePause>>>,
     #[cfg(test)]
     pub(super) before_pending_admit: Mutex<Option<Arc<RetirePause>>>,
+    #[cfg(test)]
+    pub(super) before_recency_lock: Mutex<Option<Arc<std::sync::Barrier>>>,
 }
 
 pub(super) struct SniffGuard<'a> {
@@ -246,6 +248,12 @@ impl UdpNat {
             return FlowSlot::Existing(existing.clone());
         }
         let (slot, victim) = {
+            #[cfg(test)]
+            let barrier = lock(&self.before_recency_lock).clone();
+            #[cfg(test)]
+            if let Some(barrier) = barrier {
+                barrier.wait();
+            }
             let mut recency = lock(&self.recency);
             let (slot, recent) = match self.flows.entry(id.clone()) {
                 Entry::Occupied(entry) => (FlowSlot::Existing(entry.get().clone()), None),
