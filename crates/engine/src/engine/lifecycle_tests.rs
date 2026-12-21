@@ -3317,3 +3317,80 @@ async fn of_two_overlapping_setups_the_one_admitted_later_stays() {
     assert_eq!(engine.mitm().module_status().unwrap()[0].name, "m-second");
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_config_waits_for_handed_off_merged_commit_before_working_file_replacement() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = bare_engine();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
+
+    let config_path = home.path().join("config.yaml");
+    let config_a = "mixed-port: 0\nmode: rule\nrules:\n  - MATCH,DIRECT\n";
+    std::fs::write(&config_path, config_a).unwrap();
+    engine
+        .setup(SetupRequest {
+            source: crate::ProfileSource::Working,
+            ..super::tests::setup_request()
+        })
+        .await
+        .unwrap();
+
+    let profile_b_path = home.path().join("profile-b.yaml");
+    std::fs::write(&profile_b_path, "proxies: []\nrules:\n  - MATCH,DIRECT\n").unwrap();
+    let (entered_save, resume_save) = engine.pause_next_save_profile();
+    let engine_b = Arc::clone(&engine);
+    let profile_b_str = profile_b_path.to_str().unwrap().to_owned();
+    let merged_apply = tokio::spawn(async move {
+        engine_b
+            .setup(SetupRequest {
+                source: crate::ProfileSource::Merged {
+                    path: profile_b_str,
+                    overlay: "{\"mixed-port\": 0, \"mode\": \"direct\"}".to_owned(),
+                },
+                ..super::tests::setup_request()
+            })
+            .await
+    });
+    timeout(PATIENCE, entered_save).await.unwrap().unwrap();
+
+    merged_apply.abort();
+    let _ = merged_apply.await;
+
+    let engine_sync = Arc::clone(&engine);
+    let mut syncing = tokio::spawn(async move { engine_sync.sync_config().await });
+    assert!(
+        timeout(Duration::from_millis(40), &mut syncing)
+            .await
+            .is_err(),
+        "sync_config completed before handed-off commit finished saving"
+    );
+
+    resume_save.send(()).unwrap();
+    timeout(PATIENCE, syncing).await.unwrap().unwrap().unwrap();
+    assert!(
+        std::fs::read_to_string(&config_path)
+            .unwrap()
+            .contains("direct"),
+        "expected handed-off merged commit to finish saving before replacement"
+    );
+
+    let config_c = "mixed-port: 0\nmode: global\nrules:\n  - MATCH,DIRECT\n";
+    std::fs::write(&config_path, config_c).unwrap();
+    engine
+        .setup(SetupRequest {
+            source: crate::ProfileSource::Working,
+            ..super::tests::setup_request()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(std::fs::read_to_string(&config_path).unwrap(), config_c);
+    assert_eq!(
+        engine.general().await.unwrap().mode,
+        concord_common::TunnelMode::Global
+    );
+    timeout(PATIENCE, engine.shutdown()).await.unwrap();
+}

@@ -120,6 +120,17 @@
       }
     },
     {
+      "name": "config.sync",
+      "kind": "unary",
+      "exec": "serial",
+      "params": {
+        "$ref": "#/$defs/Empty"
+      },
+      "result": {
+        "$ref": "#/$defs/Empty"
+      }
+    },
+    {
       "name": "config.patch",
       "kind": "unary",
       "exec": "serial",

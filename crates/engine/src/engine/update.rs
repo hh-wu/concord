@@ -132,6 +132,28 @@ impl Engine {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn pause_next_save_profile(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (resume, resume_rx) = tokio::sync::oneshot::channel();
+        *lock(&self.pause_before_save_profile_hook) = Some((entered_tx, resume_rx));
+        (entered, resume)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) async fn pause_before_save_profile(&self) {
+        let hook = lock(&self.pause_before_save_profile_hook).take();
+        if let Some((entered_tx, resume_rx)) = hook {
+            let _ = entered_tx.send(());
+            let _ = resume_rx.await;
+        }
+    }
+
     pub fn set_cli_watchdog_options(&self, options: &concord_common::CoreOptions) {
         self.cli_watchdog
             .store(Arc::new(concord_common::CoreOptions {
@@ -455,6 +477,10 @@ impl Engine {
                 .is_running()
                 .then(|| self.watchdog_config_for_options(&merged_options, &applied));
             let watchdog = self.watchdog.prepare(next_watchdog);
+            #[cfg(any(test, feature = "test-support"))]
+            if save.is_some() {
+                self.pause_before_save_profile().await;
+            }
             if let Some(bytes) = save {
                 crate::apply::save_profile(&home, bytes).await?;
             }

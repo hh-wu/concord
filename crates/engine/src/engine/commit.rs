@@ -242,4 +242,11 @@ impl Engine {
         }
         Ok(state)
     }
+
+    /// Waits until any previously handed-off configuration commit releases the config guard.
+    pub async fn sync_config(&self) -> Result<(), Failure> {
+        let ticket = self.life_ticket()?;
+        let _state = self.state.lock().await;
+        self.lifetime.still(ticket)
+    }
 }

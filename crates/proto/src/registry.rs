@@ -133,6 +133,7 @@ macro_rules! with_methods {
             { kind: unary, fun: debug_crash, name: "debug.crash", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::Empty, event: (), policy: None, cap: Debug }
 
             { kind: unary, fun: config_apply, name: "config.apply", exec: Serial, params: $crate::types::ConfigApplyParams, result: $crate::types::ConfigApplyResult, event: (), policy: None, cap: None }
+            { kind: unary, fun: config_sync, name: "config.sync", exec: Serial, params: $crate::types::Empty, result: $crate::types::Empty, event: (), policy: None, cap: None }
             { kind: unary, fun: config_patch, name: "config.patch", exec: Serial, params: $crate::types::ConfigPatchParams, result: $crate::types::ChangeSeq, event: (), policy: None, cap: None }
             { kind: unary, fun: config_general, name: "config.general", exec: Concurrent, params: $crate::types::Empty, result: $crate::types::GeneralState, event: (), policy: None, cap: None }
             { kind: unary, fun: config_validate, name: "config.validate", exec: Concurrent, params: $crate::types::ConfigValidateParams, result: $crate::types::ConfigValidateResult, event: (), policy: None, cap: None }

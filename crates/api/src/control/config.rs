@@ -386,6 +386,11 @@ impl Control {
         self.config_apply_as(Origin::Host, params).await
     }
 
+    pub(super) async fn config_sync(&self, _params: Empty) -> Result<Empty, ApiError> {
+        self.engine.sync_config().await.map_err(core_error)?;
+        Ok(Empty {})
+    }
+
     fn adopt_host_controller(&self, host: HostSettings) {
         let HostSettings {
             external_controller,

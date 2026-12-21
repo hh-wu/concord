@@ -118,6 +118,14 @@ pub struct SetupRequest {
 
 type LifecycleObserver = Arc<dyn Fn() + Send + Sync>;
 
+#[cfg(any(test, feature = "test-support"))]
+type PauseHook = StdMutex<
+    Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+>;
+
 fn keep_listener_settings(
     next: &mut concord_config::general::General,
     current: &concord_config::general::General,
@@ -195,12 +203,9 @@ pub struct Engine {
     pub(crate) watchdog: MemoryWatchdog,
     pub(super) cli_watchdog: ArcSwap<CoreOptions>,
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) pause_after_setup_read_before_prepare: StdMutex<
-        Option<(
-            tokio::sync::oneshot::Sender<()>,
-            tokio::sync::oneshot::Receiver<()>,
-        )>,
-    >,
+    pub(crate) pause_after_setup_read_before_prepare: PauseHook,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) pause_before_save_profile_hook: PauseHook,
     /// The engine's own tasks on its tracker, which only the end of the work they do stops.
     pub(crate) own: Tasks,
     prober: Prober,
@@ -368,6 +373,8 @@ impl Engine {
             cli_watchdog: ArcSwap::from_pointee(CoreOptions::default()),
             #[cfg(any(test, feature = "test-support"))]
             pause_after_setup_read_before_prepare: StdMutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            pause_before_save_profile_hook: StdMutex::new(None),
             own,
             prober,
             tasks,
