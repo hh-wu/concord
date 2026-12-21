@@ -39,8 +39,8 @@ pub use concord_platform::{CallerScope, HomeDir};
 pub use engine::ListedProxyProvider;
 pub use engine::is_geox_key;
 pub use engine::{
-    Engine, EngineConfig, LifeTicket, MitmService, OnCommitted, Outcome, PeerAdmission,
-    ProfileFile, ProfileSource, Providers, SetupRequest, TunPatch, UpdateRequest,
+    ConfigOpGuard, Engine, EngineConfig, LifeTicket, MitmService, OnCommitted, Outcome,
+    PeerAdmission, ProfileFile, ProfileSource, Providers, SetupRequest, TunPatch, UpdateRequest,
 };
 pub use error::Failure;
 pub use faults::{Service, ServiceFault};

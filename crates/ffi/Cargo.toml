@@ -19,7 +19,7 @@ tokio = { workspace = true, features = ["sync", "rt"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
-concord-engine = { workspace = true }
+concord-engine = { workspace = true, features = ["test-support"] }
 concord-platform = { workspace = true }
 serde_json = { workspace = true }
 tempfile = { workspace = true }

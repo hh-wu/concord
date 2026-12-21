@@ -133,6 +133,28 @@ impl Engine {
     }
 
     #[cfg(any(test, feature = "test-support"))]
+    pub fn pause_next_before_admitted(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (entered_tx, entered) = tokio::sync::oneshot::channel();
+        let (resume, resume_rx) = tokio::sync::oneshot::channel();
+        *lock(&self.pause_before_admitted_hook) = Some((entered_tx, resume_rx));
+        (entered, resume)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) async fn pause_before_admitted(&self) {
+        let hook = lock(&self.pause_before_admitted_hook).take();
+        if let Some((entered_tx, resume_rx)) = hook {
+            let _ = entered_tx.send(());
+            let _ = resume_rx.await;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
     pub fn pause_next_save_profile(
         &self,
     ) -> (

@@ -1,11 +1,15 @@
+use std::collections::BTreeSet;
 use std::future::Future;
-use std::sync::Arc;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
 
-use tokio::sync::{OwnedMutexGuard, watch};
+use concord_platform::{CallerScope, HomeDir};
+use tokio::sync::{Notify, OwnedMutexGuard, watch};
 
-use super::{Applied, Engine};
+use super::{Applied, Engine, ProfileFile, ProfileSource, apply};
 use crate::error::Failure;
+use crate::ops;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stage {
@@ -222,11 +226,143 @@ impl Engine {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct ConfigOps {
+    next_seq: AtomicU64,
+    active: StdMutex<BTreeSet<u64>>,
+    changed: Notify,
+}
+
+pub struct ConfigOpGuard {
+    ops: Arc<ConfigOps>,
+    seq: u64,
+}
+
+impl Drop for ConfigOpGuard {
+    fn drop(&mut self) {
+        let mut active = self.ops.active.lock().unwrap_or_else(|e| e.into_inner());
+        active.remove(&self.seq);
+        drop(active);
+        self.ops.changed.notify_waiters();
+    }
+}
+
+impl ConfigOps {
+    pub(crate) fn begin(self: &Arc<Self>) -> ConfigOpGuard {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+        active.insert(seq);
+        drop(active);
+        ConfigOpGuard {
+            ops: Arc::clone(self),
+            seq,
+        }
+    }
+
+    pub(crate) async fn wait_earlier(&self) {
+        let cutoff = {
+            let _active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+            self.next_seq.load(Ordering::SeqCst)
+        };
+        loop {
+            let notified = self.changed.notified();
+            {
+                let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+                if active.first().is_none_or(|&oldest| oldest >= cutoff) {
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
+}
+
 impl Engine {
     /// Taken where a request first reaches the engine, before it waits for a lock or reads a
     /// file, and passed down with the work it began.
     pub fn life_ticket(&self) -> Result<LifeTicket, Failure> {
         self.lifetime.ticket()
+    }
+
+    /// Keeps subsequent `config.sync` callers waiting until this guard drops.
+    pub fn begin_config_sync_barrier(&self) -> ConfigOpGuard {
+        self.config_ops.begin()
+    }
+
+    /// Reads a regular file inside the home directory for
+    /// [`ProfileSource::File`]. The apply waits for no file under the config guard, and refuses
+    /// the file if the home has changed since.
+    pub async fn read_profile_file(&self, path: String) -> Result<ProfileFile, Failure> {
+        let (home, bytes) = self
+            .read_in_home(move |home| {
+                let read = home.read_bounded(&path, ops::PROFILE_FILE_LIMIT);
+                read.map_err(|source| (path, source))
+            })
+            .await?;
+        let bytes = bytes.map_err(|(path, source)| Failure::Open { path, source })?;
+        Ok(ProfileFile { bytes, home })
+    }
+
+    /// As [`Engine::read_profile_file`], for the file a core was started from, opened in its
+    /// caller's scope.
+    pub async fn read_started_file(
+        &self,
+        scope: CallerScope,
+        path: PathBuf,
+    ) -> Result<ProfileFile, Failure> {
+        let (home, bytes) = self
+            .read_in_home(move |_| HomeDir::read_scoped(&scope, &path, ops::PROFILE_FILE_LIMIT))
+            .await?;
+        let bytes = bytes.map_err(|err| Failure::core(err.to_string()))?;
+        Ok(ProfileFile { bytes, home })
+    }
+
+    /// What `read` returns, and the home that was in force when it was asked.
+    async fn read_in_home<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&HomeDir) -> T + Send + 'static,
+    ) -> Result<(Arc<HomeDir>, T), Failure> {
+        let home = self
+            .home()
+            .ok_or_else(|| Failure::core("the engine is not initialized"))?;
+        let reader = home.clone();
+        let read = self
+            .shared
+            .proxy_tasks
+            .tasks()
+            .spawn_blocking_independent(move || read(&reader))
+            .await
+            .map_err(|err| Failure::core(err.to_string()))?;
+        Ok((home, read))
+    }
+
+    /// Reads what a request names before its apply is admitted, so no caller's file is waited
+    /// for under the config guard. The home returned must still be in force at admission.
+    pub(super) async fn read_source(
+        &self,
+        ticket: LifeTicket,
+        source: ProfileSource,
+    ) -> Result<(apply::Source, Option<Arc<HomeDir>>), Failure> {
+        Ok(match source {
+            ProfileSource::Working => (apply::Source::Working, None),
+            ProfileSource::Started => (apply::Source::Started, None),
+            ProfileSource::Text(bytes) => (apply::Source::Replacement(bytes), None),
+            ProfileSource::File(file) => (apply::Source::Replacement(file.bytes), Some(file.home)),
+            ProfileSource::Merged { path, overlay } => {
+                // A request of an ended lifetime is refused without opening its file.
+                self.lifetime.still(ticket)?;
+                let name = path.clone();
+                let (home, read) = self
+                    .read_in_home(move |home| home.read_caller(&name, ops::PROFILE_FILE_LIMIT))
+                    .await?;
+                let source = apply::Source::Merged {
+                    path,
+                    read,
+                    overlay,
+                };
+                (source, Some(home))
+            }
+        })
     }
 
     /// The config guard, once `ticket`'s lifetime admits the work: work from a lifetime that
@@ -243,9 +379,11 @@ impl Engine {
         Ok(state)
     }
 
-    /// Waits until any previously handed-off configuration commit releases the config guard.
+    /// Waits until earlier configuration operations (including pre-admission reads, closing
+    /// sessions, and handed-off commits) finish and release the config guard.
     pub async fn sync_config(&self) -> Result<(), Failure> {
         let ticket = self.life_ticket()?;
+        self.config_ops.wait_earlier().await;
         let _state = self.state.lock().await;
         self.lifetime.still(ticket)
     }

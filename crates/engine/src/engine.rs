@@ -1,6 +1,5 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -14,7 +13,7 @@ use concord_dns::{QueryError, QueryView};
 use concord_group::{Outbounds, SelectionStore};
 use concord_inbound::Listeners;
 use concord_net::{LoopbackGuard, Sockets};
-use concord_platform::{CallerScope, HomeDir, Platform};
+use concord_platform::{HomeDir, Platform};
 use concord_rules::geo::GeoStore;
 use concord_tls::TrustStore;
 use concord_tunnel::{ConnTable, Tunnel, TunnelStatus};
@@ -71,8 +70,8 @@ pub use peer_ports::PeerAdmission;
 pub use providers::ListedProxyProvider;
 pub use update::is_geox_key;
 
-pub use commit::LifeTicket;
-pub(crate) use commit::{Claim, Lifetime};
+pub(crate) use commit::{Claim, ConfigOps, Lifetime};
+pub use commit::{ConfigOpGuard, LifeTicket};
 pub use mitm::{
     ConnectionExchanges, FailureReason, FetchFailure, MitmService, ModuleStatus, ResourceState,
     ResourceStatus,
@@ -199,11 +198,14 @@ pub struct Engine {
     pub(crate) mitm: Arc<MitmService>,
     pub(crate) ordered_events: events::OrderedEvents,
     pub(super) lifetime: Arc<Lifetime>,
+    pub(super) config_ops: Arc<ConfigOps>,
     pub(crate) pressure: Arc<PressureArbiter>,
     pub(crate) watchdog: MemoryWatchdog,
     pub(super) cli_watchdog: ArcSwap<CoreOptions>,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) pause_after_setup_read_before_prepare: PauseHook,
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) pause_before_admitted_hook: PauseHook,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) pause_before_save_profile_hook: PauseHook,
     /// The engine's own tasks on its tracker, which only the end of the work they do stops.
@@ -368,11 +370,14 @@ impl Engine {
             mitm,
             ordered_events,
             lifetime,
+            config_ops: Arc::default(),
             pressure,
             watchdog,
             cli_watchdog: ArcSwap::from_pointee(CoreOptions::default()),
             #[cfg(any(test, feature = "test-support"))]
             pause_after_setup_read_before_prepare: StdMutex::new(None),
+            #[cfg(any(test, feature = "test-support"))]
+            pause_before_admitted_hook: StdMutex::new(None),
             #[cfg(any(test, feature = "test-support"))]
             pause_before_save_profile_hook: StdMutex::new(None),
             own,
@@ -384,82 +389,6 @@ impl Engine {
             usage: Default::default(),
             host_credential: StdMutex::new(None),
             answered: StdMutex::new(released()),
-        })
-    }
-
-    /// Reads a regular file inside the home directory for
-    /// [`ProfileSource::File`]. The apply waits for no file under the config guard, and refuses
-    /// the file if the home has changed since.
-    pub async fn read_profile_file(&self, path: String) -> Result<ProfileFile, Failure> {
-        let (home, bytes) = self
-            .read_in_home(move |home| {
-                let read = home.read_bounded(&path, ops::PROFILE_FILE_LIMIT);
-                read.map_err(|source| (path, source))
-            })
-            .await?;
-        let bytes = bytes.map_err(|(path, source)| Failure::Open { path, source })?;
-        Ok(ProfileFile { bytes, home })
-    }
-
-    /// As [`Engine::read_profile_file`], for the file a core was started from, opened in its
-    /// caller's scope.
-    pub async fn read_started_file(
-        &self,
-        scope: CallerScope,
-        path: PathBuf,
-    ) -> Result<ProfileFile, Failure> {
-        let (home, bytes) = self
-            .read_in_home(move |_| HomeDir::read_scoped(&scope, &path, ops::PROFILE_FILE_LIMIT))
-            .await?;
-        let bytes = bytes.map_err(|err| Failure::core(err.to_string()))?;
-        Ok(ProfileFile { bytes, home })
-    }
-
-    /// What `read` returns, and the home that was in force when it was asked.
-    async fn read_in_home<T: Send + 'static>(
-        &self,
-        read: impl FnOnce(&HomeDir) -> T + Send + 'static,
-    ) -> Result<(Arc<HomeDir>, T), Failure> {
-        let home = self
-            .home()
-            .ok_or_else(|| Failure::core("the engine is not initialized"))?;
-        let reader = home.clone();
-        let read = self
-            .shared
-            .proxy_tasks
-            .tasks()
-            .spawn_blocking_independent(move || read(&reader))
-            .await
-            .map_err(|err| Failure::core(err.to_string()))?;
-        Ok((home, read))
-    }
-
-    /// Reads what a request names before its apply is admitted, so no caller's file is waited
-    /// for under the config guard. The home returned must still be in force at admission.
-    async fn read_source(
-        &self,
-        ticket: LifeTicket,
-        source: ProfileSource,
-    ) -> Result<(apply::Source, Option<Arc<HomeDir>>), Failure> {
-        Ok(match source {
-            ProfileSource::Working => (apply::Source::Working, None),
-            ProfileSource::Started => (apply::Source::Started, None),
-            ProfileSource::Text(bytes) => (apply::Source::Replacement(bytes), None),
-            ProfileSource::File(file) => (apply::Source::Replacement(file.bytes), Some(file.home)),
-            ProfileSource::Merged { path, overlay } => {
-                // A request of an ended lifetime is refused without opening its file.
-                self.lifetime.still(ticket)?;
-                let name = path.clone();
-                let (home, read) = self
-                    .read_in_home(move |home| home.read_caller(&name, ops::PROFILE_FILE_LIMIT))
-                    .await?;
-                let source = apply::Source::Merged {
-                    path,
-                    read,
-                    overlay,
-                };
-                (source, Some(home))
-            }
         })
     }
 
@@ -581,7 +510,10 @@ impl Engine {
         on_committed: Option<OnCommitted>,
         admission: PeerAdmission,
     ) -> Result<Vec<crate::views::WarningView>, Failure> {
+        let config_op = self.config_ops.begin();
         let (source, read_in) = self.read_source(ticket, request.source).await?;
+        #[cfg(any(test, feature = "test-support"))]
+        self.pause_before_admitted().await;
         let state = self.admitted(ticket).await?;
         let mitm_term = self.mitm.snapshot_active()?;
         let home = Arc::clone(mitm_term.home());
@@ -636,6 +568,7 @@ impl Engine {
         let engine = Arc::clone(self);
         let returned = built.warnings.read();
         self.hand_over(async move {
+            let _config_op = config_op;
             let committed = Arc::clone(&engine)
                 .commit_prepared_setup(
                     state,

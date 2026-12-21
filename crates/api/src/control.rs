@@ -30,6 +30,7 @@ mod proxy;
 mod tests;
 mod tun;
 
+pub use concord_engine::ConfigOpGuard;
 pub use config::Reload;
 
 /// What the process that embeds the core knows and the core cannot find out.

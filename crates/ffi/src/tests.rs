@@ -539,3 +539,168 @@ fn a_message_past_the_limit_is_answered_without_a_copy_and_the_session_goes_on()
     let stats = host.call(2, "core.stats", json!({}));
     assert!(stats.get("result").is_some(), "{stats}");
 }
+
+#[test]
+fn two_independent_rpc_sessions_order_config_sync_across_pre_admission_apply_and_session_close() {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let entered = runtime.enter();
+    let bus = EventBus::new();
+    let engine = Engine::new(EngineConfig {
+        sink: bus.clone(),
+        android: true,
+        platform: Arc::new(NativePlatform::new()),
+    });
+    let control = Control::new(engine.clone(), bus.clone(), ControlOptions::default());
+    let server = Arc::new(Server::new(control));
+    drop(entered);
+    let local_hub = Hub::new(runtime.handle().clone(), server);
+
+    let open_session = |hub: &Arc<Hub>| -> (u64, Inbox<Vec<u8>>) {
+        let (sender, inbox) = channel();
+        let tap = Tap {
+            sender,
+            alive: Arc::new(AtomicBool::new(true)),
+            released: Arc::new(AtomicUsize::new(0)),
+        };
+        let id = hub.open(Box::new(tap));
+        assert_ne!(id, 0);
+        let hello = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "core.hello",
+            "params": {"protocol": {"min": 1, "max": 1}, "client": {"name": "test", "version": "0"}}
+        })
+        .to_string()
+        .into_bytes();
+        assert!(hub.send(id, &hello));
+        let reply: Value = serde_json::from_slice(&inbox.recv_timeout(WAIT).unwrap()).unwrap();
+        assert!(reply.get("result").is_some(), "{reply}");
+        (id, inbox)
+    };
+    let send_rpc = |hub: &Arc<Hub>, session: u64, id: u64, method: &str, params: Value| {
+        let bytes = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+            .to_string()
+            .into_bytes();
+        assert!(hub.send(session, &bytes));
+    };
+
+    let home = tempfile::tempdir().unwrap();
+    let config_path = home.path().join("config.yaml");
+    let config_a = "mixed-port: 0\nmode: rule\nrules:\n  - MATCH,DIRECT\n";
+    std::fs::write(&config_path, config_a).unwrap();
+    let profile_b_path = home.path().join("profile-b.yaml");
+    std::fs::write(&profile_b_path, "proxies: []\nrules:\n  - MATCH,DIRECT\n").unwrap();
+
+    let (flutter_s1, flutter_rx1) = open_session(&local_hub);
+    let (native_s, native_rx) = open_session(&local_hub);
+
+    send_rpc(
+        &local_hub,
+        flutter_s1,
+        2,
+        "core.init",
+        json!({"home": home.path().to_str().unwrap(), "version": 0}),
+    );
+    let init_reply: Value =
+        serde_json::from_slice(&flutter_rx1.recv_timeout(WAIT).unwrap()).unwrap();
+    assert!(init_reply.get("result").is_some(), "{init_reply}");
+
+    send_rpc(&local_hub, flutter_s1, 3, "config.apply", json!({}));
+    let apply_a: Value = serde_json::from_slice(&flutter_rx1.recv_timeout(WAIT).unwrap()).unwrap();
+    assert!(apply_a.get("result").is_some(), "{apply_a}");
+
+    // Case 1: Flutter starts merged apply B paused pre-admission, then detaches/closes its session.
+    let (entered_pre, resume_pre) = engine.pause_next_before_admitted();
+    send_rpc(
+        &local_hub,
+        flutter_s1,
+        4,
+        "config.apply",
+        json!({
+            "profile": {"path": profile_b_path.to_str().unwrap()},
+            "overlay": {"mixed-port": 0, "mode": "direct"}
+        }),
+    );
+    runtime.block_on(async {
+        tokio::time::timeout(WAIT, entered_pre)
+            .await
+            .unwrap()
+            .unwrap();
+    });
+
+    local_hub.close(flutter_s1);
+    send_rpc(&local_hub, native_s, 10, "config.sync", json!({}));
+    let sync_reply: Value = serde_json::from_slice(&native_rx.recv_timeout(WAIT).unwrap()).unwrap();
+    assert!(sync_reply.get("result").is_some(), "{sync_reply}");
+    let _ = resume_pre.send(());
+
+    std::fs::write(&config_path, config_a).unwrap();
+    send_rpc(&local_hub, native_s, 11, "config.apply", json!({}));
+    let restore_reply: Value =
+        serde_json::from_slice(&native_rx.recv_timeout(WAIT).unwrap()).unwrap();
+    assert!(restore_reply.get("result").is_some(), "{restore_reply}");
+    assert!(
+        std::fs::read_to_string(&config_path)
+            .unwrap()
+            .contains("rule"),
+        "closed pre-admission apply must not overwrite restored config A"
+    );
+
+    // Case 2: Second Flutter session starts merged apply B paused pre-admission and survives to commit.
+    let (flutter_s2, flutter_rx2) = open_session(&local_hub);
+    let (entered_pre2, resume_pre2) = engine.pause_next_before_admitted();
+    send_rpc(
+        &local_hub,
+        flutter_s2,
+        20,
+        "config.apply",
+        json!({
+            "profile": {"path": profile_b_path.to_str().unwrap()},
+            "overlay": {"mixed-port": 0, "mode": "direct"}
+        }),
+    );
+    runtime.block_on(async {
+        tokio::time::timeout(WAIT, entered_pre2)
+            .await
+            .unwrap()
+            .unwrap();
+    });
+
+    send_rpc(&local_hub, native_s, 12, "config.sync", json!({}));
+    assert!(
+        native_rx.recv_timeout(Duration::from_millis(40)).is_err(),
+        "config.sync on session 2 must wait while session 1 pre-admission apply is live"
+    );
+
+    resume_pre2.send(()).unwrap();
+    let sync_reply2: Value =
+        serde_json::from_slice(&native_rx.recv_timeout(WAIT).unwrap()).unwrap();
+    assert!(sync_reply2.get("result").is_some(), "{sync_reply2}");
+    let apply_b2: Value = serde_json::from_slice(&flutter_rx2.recv_timeout(WAIT).unwrap()).unwrap();
+    assert!(apply_b2.get("result").is_some(), "{apply_b2}");
+    assert!(
+        std::fs::read_to_string(&config_path)
+            .unwrap()
+            .contains("direct"),
+        "merged apply B should have completed before native recovery restores A"
+    );
+
+    std::fs::write(&config_path, config_a).unwrap();
+    send_rpc(&local_hub, native_s, 13, "config.apply", json!({}));
+    let restore_reply2: Value =
+        serde_json::from_slice(&native_rx.recv_timeout(WAIT).unwrap()).unwrap();
+    assert!(restore_reply2.get("result").is_some(), "{restore_reply2}");
+    assert!(
+        std::fs::read_to_string(&config_path)
+            .unwrap()
+            .contains("rule")
+    );
+
+    local_hub.close(flutter_s2);
+    local_hub.close(native_s);
+    runtime.block_on(engine.shutdown());
+}

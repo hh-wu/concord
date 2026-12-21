@@ -3394,3 +3394,98 @@ async fn sync_config_waits_for_handed_off_merged_commit_before_working_file_repl
     );
     timeout(PATIENCE, engine.shutdown()).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_config_waits_for_pre_admission_merged_apply_until_cancelled_or_committed() {
+    let home = tempfile::tempdir().unwrap();
+    let engine = bare_engine();
+    engine
+        .init_async(home.path().to_str().unwrap(), 0)
+        .await
+        .unwrap();
+
+    let config_path = home.path().join("config.yaml");
+    let config_a = "mixed-port: 0\nmode: rule\nrules:\n  - MATCH,DIRECT\n";
+    std::fs::write(&config_path, config_a).unwrap();
+    engine
+        .setup(SetupRequest {
+            source: crate::ProfileSource::Working,
+            ..super::tests::setup_request()
+        })
+        .await
+        .unwrap();
+
+    let profile_b_path = home.path().join("profile-b.yaml");
+    std::fs::write(&profile_b_path, "proxies: []\nrules:\n  - MATCH,DIRECT\n").unwrap();
+    let profile_b_str = profile_b_path.to_str().unwrap().to_owned();
+
+    let (entered_pre, resume_pre) = engine.pause_next_before_admitted();
+    let engine_b = Arc::clone(&engine);
+    let path_b = profile_b_str.clone();
+    let apply_b = tokio::spawn(async move {
+        engine_b
+            .setup(SetupRequest {
+                source: crate::ProfileSource::Merged {
+                    path: path_b,
+                    overlay: "{\"mixed-port\": 0, \"mode\": \"direct\"}".to_owned(),
+                },
+                ..super::tests::setup_request()
+            })
+            .await
+    });
+    timeout(PATIENCE, entered_pre).await.unwrap().unwrap();
+
+    let engine_sync = Arc::clone(&engine);
+    let mut syncing = tokio::spawn(async move { engine_sync.sync_config().await });
+    assert!(
+        timeout(Duration::from_millis(40), &mut syncing)
+            .await
+            .is_err(),
+        "sync_config completed before pre-admission merged apply finished"
+    );
+
+    resume_pre.send(()).unwrap();
+    timeout(PATIENCE, syncing).await.unwrap().unwrap().unwrap();
+    timeout(PATIENCE, apply_b).await.unwrap().unwrap().unwrap();
+    assert!(
+        std::fs::read_to_string(&config_path)
+            .unwrap()
+            .contains("direct")
+    );
+
+    std::fs::write(&config_path, config_a).unwrap();
+    let (entered_cancel, _resume_cancel) = engine.pause_next_before_admitted();
+    let engine_c = Arc::clone(&engine);
+    let apply_c = tokio::spawn(async move {
+        engine_c
+            .setup(SetupRequest {
+                source: crate::ProfileSource::Merged {
+                    path: profile_b_str,
+                    overlay: "{\"mixed-port\": 0, \"mode\": \"global\"}".to_owned(),
+                },
+                ..super::tests::setup_request()
+            })
+            .await
+    });
+    timeout(PATIENCE, entered_cancel).await.unwrap().unwrap();
+
+    let engine_sync2 = Arc::clone(&engine);
+    let mut syncing2 = tokio::spawn(async move { engine_sync2.sync_config().await });
+    assert!(
+        timeout(Duration::from_millis(40), &mut syncing2)
+            .await
+            .is_err(),
+        "sync_config completed while pre-admission merged apply was still live"
+    );
+
+    apply_c.abort();
+    let _ = apply_c.await;
+    timeout(PATIENCE, syncing2).await.unwrap().unwrap().unwrap();
+    assert!(
+        std::fs::read_to_string(&config_path)
+            .unwrap()
+            .contains("rule")
+    );
+
+    timeout(PATIENCE, engine.shutdown()).await.unwrap();
+}
