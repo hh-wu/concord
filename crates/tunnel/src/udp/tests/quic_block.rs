@@ -156,3 +156,55 @@ async fn without_a_quic_sniffer_the_decision_is_by_the_address() {
     let seen = send_to(ADDRESS, off(), &[&first]).await;
     assert_eq!(seen, blocked(ADDRESS, false));
 }
+
+#[tokio::test(start_paused = true)]
+async fn without_a_quic_sniffer_blocked_flow_preserves_full_nat_table() {
+    let (tunnel, inner) = inner();
+    let outbound = GateOutbound::arc(false, []);
+    let _runtime = test_runtime_with_sniffer(
+        &tunnel,
+        &inner,
+        outbound.clone(),
+        Dispatcher::new(DispatcherConfig::default()),
+    );
+    let blocker = Arc::new(Blocker {
+        listed: ADDRESS,
+        asked: Mutex::default(),
+    });
+    tunnel.set_interceptor(blocker.clone());
+
+    let mut existing = Vec::with_capacity(MAX_FLOWS);
+    for i in 0..MAX_FLOWS {
+        let id = FlowId {
+            src: SocketAddr::from(([10, 1, (i >> 8) as u8, (i & 0xff) as u8], 1000)),
+            conn: 0,
+            dst: Address::Socket(SocketAddr::from(([198, 51, 100, 1], 443))),
+        };
+        let _ = inner.nat.get_or_create_flow(id.clone(), pending_flow);
+        existing.push(id);
+    }
+    assert_eq!(inner.nat.flows.len(), MAX_FLOWS);
+
+    let reply: Arc<dyn UdpReply> = Arc::new(Client::default());
+    let inbound = InboundInfo::new(InboundKind::Socks5);
+    let payload = client_hello().swap_remove(0);
+    let blocked_flow = UdpFlow {
+        inbound: &inbound,
+        src: source(),
+        conn: 0,
+        dst: Address::Socket(SocketAddr::new(ADDRESS.parse().unwrap(), 443)),
+        dscp: 0,
+    };
+    handle(&inner, blocked_flow, UdpPayload::Borrowed(&payload), &reply);
+    sleep(QUIC_WAIT * 2).await;
+
+    assert_eq!(inner.nat.flows.len(), MAX_FLOWS);
+    for id in &existing {
+        assert!(inner.nat.flows.contains_key(id));
+    }
+    assert_eq!(outbound.dials.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        lock(&blocker.asked).as_slice(),
+        &[(ADDRESS.to_string(), false)]
+    );
+}

@@ -23,6 +23,7 @@ pub(super) struct FlowInit {
     pub(super) state: FlowState,
     pub(super) reply: Arc<dyn UdpReply>,
     pub(super) epoch: CloseEpoch,
+    pub(super) drop_checked: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -293,8 +294,12 @@ pub(super) fn deliver(
     }
 }
 
-fn prepare_flow_state(runtime: &Runtime, meta: FlowMeta) -> Option<(FlowState, Option<QuicPlan>)> {
-    let mut state = FlowState::new(meta);
+fn prepare_flow_state(
+    inner: &Inner,
+    runtime: &Runtime,
+    meta: FlowMeta,
+) -> Option<(FlowState, Option<QuicPlan>)> {
+    let state = FlowState::new(meta);
     if !state.valid() {
         tracing::warn!(
             "[Metadata] not valid: {} --> {}",
@@ -303,7 +308,8 @@ fn prepare_flow_state(runtime: &Runtime, meta: FlowMeta) -> Option<(FlowState, O
         );
         return None;
     }
-    if let Err(err) = pre_handle(&mut state.clone(), &runtime.dns) {
+    let mut handled = state.clone();
+    if let Err(err) = pre_handle(&mut handled, &runtime.dns) {
         tracing::debug!("[Metadata PreHandle] error: {err}");
         return None;
     }
@@ -313,6 +319,12 @@ fn prepare_flow_state(runtime: &Runtime, meta: FlowMeta) -> Option<(FlowState, O
         .enabled()
         .then(|| runtime.sniffer.plan_udp(&state.sniff_target()))
         .flatten();
+    if plan.is_none()
+        && let Some(slot) = inner.interceptor.load_full()
+        && slot.0.drop_quic(&handled.intercept())
+    {
+        return None;
+    }
     Some((state, plan))
 }
 
@@ -338,9 +350,10 @@ fn start_flow(
     payload: UdpPayload<'_>,
     reply: Arc<dyn UdpReply>,
 ) {
-    let Some((state, plan)) = prepare_flow_state(&runtime, meta) else {
+    let Some((state, plan)) = prepare_flow_state(inner, &runtime, meta) else {
         return;
     };
+    let drop_checked = plan.is_none();
     let epoch = CloseEpoch::capture(inner);
     let slot = inner
         .nat
@@ -361,6 +374,7 @@ fn start_flow(
                 state,
                 reply,
                 epoch,
+                drop_checked,
             },
         );
     }
@@ -376,7 +390,8 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
             return Ok(());
         }
         let _ = pre_handle(&mut init.state, &init.runtime.dns);
-        if let Some(slot) = inner.interceptor.load_full()
+        if !init.drop_checked
+            && let Some(slot) = inner.interceptor.load_full()
             && slot.0.drop_quic(&init.state.intercept())
         {
             return Err(io::Error::other("QUIC dropped for MITM"));
