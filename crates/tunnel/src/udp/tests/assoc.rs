@@ -697,25 +697,26 @@ fn two_inserts_at_once_take_only_the_one_flow_over_the_cap() {
     for n in 0..MAX_FLOWS - 1 {
         insert(n);
     }
-    // A write held on one shard stalls `len`, and the queue lock stalls what follows it, so
-    // both new flows are in the table before either inserter can take one out.
-    let held = nat.flows.get_mut(&id_of(0)).unwrap();
     let queue = lock(&nat.recency);
-    let mut free = (MAX_FLOWS..).filter(|&n| !nat.flows.try_get(&id_of(n)).is_locked());
-    let new = [free.next().unwrap(), free.next().unwrap()];
+    let new = [MAX_FLOWS - 1, MAX_FLOWS];
+    let ready = std::sync::Barrier::new(3);
 
     std::thread::scope(|scope| {
         for n in new {
-            scope.spawn(move || insert(n));
-            while !nat.flows.try_get(&id_of(n)).is_present() {
-                std::thread::yield_now();
-            }
+            let nat = &nat;
+            let ready = &ready;
+            scope.spawn(move || {
+                ready.wait();
+                let _ = nat.get_or_create_flow(id_of(n), || Flow::new(0, SniffState::Idle));
+            });
         }
-        drop(held);
-        // Only the failure needs this: it lets both inserters count before either takes.
-        std::thread::sleep(Duration::from_millis(100));
+        ready.wait();
+        std::thread::sleep(Duration::from_millis(20));
         drop(queue);
     });
 
     assert_eq!(nat.flows.len(), MAX_FLOWS);
+    assert!(nat.flows.contains_key(&id_of(new[0])));
+    assert!(nat.flows.contains_key(&id_of(new[1])));
+    assert!(!nat.flows.contains_key(&id_of(0)));
 }
