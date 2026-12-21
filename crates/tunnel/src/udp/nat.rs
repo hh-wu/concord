@@ -300,7 +300,12 @@ impl UdpNat {
         }
     }
 
-    pub(super) fn admit_sniffed(&self, id: &FlowId, flow: &Arc<Flow>, guard: &mut SniffGuard<'_>) {
+    pub(super) fn admit_sniffed(
+        &self,
+        id: &FlowId,
+        flow: &Arc<Flow>,
+        guard: &mut SniffGuard<'_>,
+    ) -> bool {
         let tick = flow.last_active.load(Ordering::Relaxed);
         let recent = Recent {
             id: id.clone(),
@@ -315,7 +320,7 @@ impl UdpNat {
                 .get(id)
                 .is_some_and(|cur| Arc::ptr_eq(&*cur, flow));
             if !present {
-                return;
+                return false;
             }
             let victim = (self.live_flows() > MAX_FLOWS)
                 .then(|| self.take_oldest(&mut recency))
@@ -327,6 +332,7 @@ impl UdpNat {
             forget_round_flow();
             old_flow.finish_retire(binding);
         }
+        true
     }
 
     /// One eviction per insert into a full table, as sing-tun's freelru (sing
@@ -565,9 +571,12 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
             {
                 return Err(io::Error::other("QUIC dropped for MITM"));
             }
-            inner
+            if !inner
                 .nat
-                .admit_sniffed(&init.id, &init.flow, &mut sniff_guard);
+                .admit_sniffed(&init.id, &init.flow, &mut sniff_guard)
+            {
+                return Ok(());
+            }
         }
         connect(&inner, &mut init).await
     };

@@ -452,3 +452,25 @@ async fn expiring_pending_flow_releases_sniff_count_before_ordinary_admission() 
     assert_eq!(inner.nat.pending_sniff_count(), 0);
     assert_eq!(inner.nat.flows.len(), MAX_FLOWS);
 }
+
+#[tokio::test(start_paused = true)]
+async fn failed_pending_admission_stops_establishment_without_creating_session() {
+    let (_tunnel, inner) = inner();
+    let pending_id = FlowId {
+        src: SocketAddr::from(([10, 10, 0, 1], 2002)),
+        conn: 0,
+        dst: Address::Socket(SocketAddr::from(([198, 51, 100, 7], 443))),
+    };
+    let FlowSlot::Created(flow) = inner
+        .nat
+        .get_or_create_pending_flow(pending_id.clone(), pending_flow)
+        .expect("pending flow")
+    else {
+        panic!("expected new pending flow");
+    };
+    let mut guard = SniffGuard::new(&inner.nat, Some(&*flow));
+    assert_eq!(inner.nat.expire_idle_flows(60, 60).len(), 1);
+    assert!(!inner.nat.admit_sniffed(&pending_id, &flow, &mut guard));
+    assert_eq!(inner.nat.pending_sniff_count(), 0);
+    assert!(inner.nat.slots.is_empty());
+}
