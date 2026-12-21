@@ -126,55 +126,73 @@ fn skip_json_value(bytes: &[u8], start: usize) -> Option<usize> {
 }
 
 pub fn frame_config_barrier(message: &[u8]) -> Option<FrameConfigBarrier> {
+    frame_config_barrier_scanned(message).0
+}
+
+fn frame_config_barrier_scanned(message: &[u8]) -> (Option<FrameConfigBarrier>, usize) {
     let mut i = skip_ws(message, 0);
     if message.get(i) != Some(&b'{') {
-        return None;
+        return (None, i);
     }
     i = skip_ws(message, i + 1);
     if message.get(i) == Some(&b'}') {
-        return None;
+        return (None, i + 1);
     }
     let mut saw_id = false;
     let mut has_id = false;
     let mut barrier: Option<FrameConfigBarrier> = None;
     loop {
-        let (key, next) = scan_json_string(message, i)?;
+        let Some((key, next)) = scan_json_string(message, i) else {
+            return (None, i);
+        };
         i = skip_ws(message, next);
         if message.get(i) != Some(&b':') {
-            return None;
+            return (None, i);
         }
         i = skip_ws(message, i + 1);
         match key.as_ref() {
             "id" => {
-                let end = skip_json_value(message, i)?;
+                let Some(end) = skip_json_value(message, i) else {
+                    return (None, i);
+                };
                 saw_id = true;
                 has_id = &message[i..end] != b"null";
                 if let Some(kind) = barrier {
-                    return has_id.then_some(kind);
+                    return (has_id.then_some(kind), end);
                 }
                 i = end;
             }
             "method" => {
-                let (method, end) = scan_json_string(message, i)?;
-                let kind = method_config_barrier(method.as_ref())?;
+                let Some((method, end)) = scan_json_string(message, i) else {
+                    return (None, i);
+                };
+                let Some(kind) = method_config_barrier(method.as_ref()) else {
+                    return (None, end);
+                };
                 barrier = Some(kind);
                 if saw_id {
-                    return has_id.then_some(kind);
+                    return (has_id.then_some(kind), end);
                 }
                 i = end;
             }
             _ => {
-                i = skip_json_value(message, i)?;
+                let Some(end) = skip_json_value(message, i) else {
+                    return (None, i);
+                };
+                i = end;
             }
         }
         i = skip_ws(message, i);
         match message.get(i) {
             Some(&b',') => i = skip_ws(message, i + 1),
-            Some(&b'}') => break,
-            _ => return None,
+            Some(&b'}') => {
+                i += 1;
+                break;
+            }
+            _ => return (None, i),
         }
     }
-    has_id.then_some(barrier).flatten()
+    (has_id.then_some(barrier).flatten(), i)
 }
 
 fn id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
@@ -269,7 +287,6 @@ pub fn resync_params(sub: u64, seq: u64) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
 
     #[test]
     fn frame_config_barrier_classifies_standard_reordered_escaped_and_notification_frames() {
@@ -326,28 +343,46 @@ mod tests {
 
     #[test]
     fn frame_config_barrier_exits_before_scanning_large_params_payload() {
-        let mut big_apply =
-            br#"{"jsonrpc":"2.0","id":10,"method":"config.apply","params":{"yaml":""#.to_vec();
+        let apply_prefix =
+            br#"{"jsonrpc":"2.0","id":10,"method":"config.apply","params":{"yaml":""#;
+        let mut big_apply = apply_prefix.to_vec();
         big_apply.resize(big_apply.len() + 8 * 1024 * 1024, b'a');
         big_apply.extend_from_slice(br#""}}"#);
 
-        let mut big_other =
-            br#"{"jsonrpc":"2.0","id":11,"method":"proxies.list","params":{"blob":""#.to_vec();
+        let other_prefix =
+            br#"{"jsonrpc":"2.0","id":11,"method":"proxies.list","params":{"blob":""#;
+        let mut big_other = other_prefix.to_vec();
         big_other.resize(big_other.len() + 8 * 1024 * 1024, b'b');
         big_other.extend_from_slice(br#""}}"#);
 
-        let started = Instant::now();
-        for _ in 0..200 {
-            assert_eq!(
-                frame_config_barrier(&big_apply),
-                Some(FrameConfigBarrier::Op)
-            );
-            assert_eq!(frame_config_barrier(&big_other), None);
-        }
+        let null_id_prefix =
+            br#"{"jsonrpc":"2.0","id":null,"method":"config.apply","params":{"yaml":""#;
+        let mut big_null_id = null_id_prefix.to_vec();
+        big_null_id.resize(big_null_id.len() + 8 * 1024 * 1024, b'c');
+        big_null_id.extend_from_slice(br#""}}"#);
+
+        let (apply_kind, apply_scanned) = frame_config_barrier_scanned(&big_apply);
+        assert_eq!(apply_kind, Some(FrameConfigBarrier::Op));
         assert!(
-            started.elapsed().as_millis() < 50,
-            "prefix classification scanned large payload: {:?}",
-            started.elapsed()
+            apply_scanned < apply_prefix.len(),
+            "scanned past prefix into params: {apply_scanned} >= {}",
+            apply_prefix.len()
+        );
+
+        let (other_kind, other_scanned) = frame_config_barrier_scanned(&big_other);
+        assert_eq!(other_kind, None);
+        assert!(
+            other_scanned < other_prefix.len(),
+            "scanned past prefix into params: {other_scanned} >= {}",
+            other_prefix.len()
+        );
+
+        let (null_kind, null_scanned) = frame_config_barrier_scanned(&big_null_id);
+        assert_eq!(null_kind, None);
+        assert!(
+            null_scanned < null_id_prefix.len(),
+            "scanned past prefix into params: {null_scanned} >= {}",
+            null_id_prefix.len()
         );
     }
 }
