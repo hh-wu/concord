@@ -17,14 +17,6 @@ pub struct Envelope {
     pub params: Option<Box<RawValue>>,
 }
 
-#[derive(Deserialize)]
-struct MethodPeek<'a> {
-    #[serde(default)]
-    id: Option<serde::de::IgnoredAny>,
-    #[serde(default, borrow)]
-    method: Option<Cow<'a, str>>,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameConfigBarrier {
     Op,
@@ -39,10 +31,150 @@ pub(crate) fn method_config_barrier(name: &str) -> Option<FrameConfigBarrier> {
     }
 }
 
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while let Some(&b) = bytes.get(i) {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn scan_json_string(bytes: &[u8], start: usize) -> Option<(Cow<'_, str>, usize)> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    let mut escaped = false;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'"' => {
+                let next = i + 1;
+                if !escaped {
+                    let text = std::str::from_utf8(&bytes[start + 1..i]).ok()?;
+                    return Some((Cow::Borrowed(text), next));
+                }
+                let text = serde_json::from_slice::<String>(&bytes[start..next]).ok()?;
+                return Some((Cow::Owned(text), next));
+            }
+            b'\\' => {
+                escaped = true;
+                i = i.checked_add(2)?;
+            }
+            0x00..=0x1f => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_string(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'"') {
+        return None;
+    }
+    let mut i = start + 1;
+    while let Some(&b) = bytes.get(i) {
+        match b {
+            b'"' => return Some(i + 1),
+            b'\\' => i = i.checked_add(2)?,
+            0x00..=0x1f => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+fn skip_json_value(bytes: &[u8], start: usize) -> Option<usize> {
+    let i = skip_ws(bytes, start);
+    match *bytes.get(i)? {
+        b'"' => skip_json_string(bytes, i),
+        b'{' | b'[' => {
+            let mut depth: usize = 0;
+            let mut pos = i;
+            while let Some(&b) = bytes.get(pos) {
+                match b {
+                    b'"' => pos = skip_json_string(bytes, pos)?,
+                    b'{' | b'[' => {
+                        depth = depth.checked_add(1)?;
+                        pos += 1;
+                    }
+                    b'}' | b']' => {
+                        depth = depth.checked_sub(1)?;
+                        pos += 1;
+                        if depth == 0 {
+                            return Some(pos);
+                        }
+                    }
+                    _ => pos += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            let mut pos = i;
+            while let Some(&b) = bytes.get(pos) {
+                if matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                    break;
+                }
+                pos += 1;
+            }
+            (pos > i).then_some(pos)
+        }
+    }
+}
+
 pub fn frame_config_barrier(message: &[u8]) -> Option<FrameConfigBarrier> {
-    let peek = serde_json::from_slice::<MethodPeek<'_>>(message).ok()?;
-    peek.id?;
-    method_config_barrier(peek.method.as_deref()?)
+    let mut i = skip_ws(message, 0);
+    if message.get(i) != Some(&b'{') {
+        return None;
+    }
+    i = skip_ws(message, i + 1);
+    if message.get(i) == Some(&b'}') {
+        return None;
+    }
+    let mut saw_id = false;
+    let mut has_id = false;
+    let mut barrier: Option<FrameConfigBarrier> = None;
+    loop {
+        let (key, next) = scan_json_string(message, i)?;
+        i = skip_ws(message, next);
+        if message.get(i) != Some(&b':') {
+            return None;
+        }
+        i = skip_ws(message, i + 1);
+        match key.as_ref() {
+            "id" => {
+                let end = skip_json_value(message, i)?;
+                saw_id = true;
+                has_id = &message[i..end] != b"null";
+                if let Some(kind) = barrier {
+                    return has_id.then_some(kind);
+                }
+                i = end;
+            }
+            "method" => {
+                let (method, end) = scan_json_string(message, i)?;
+                let kind = method_config_barrier(method.as_ref())?;
+                barrier = Some(kind);
+                if saw_id {
+                    return has_id.then_some(kind);
+                }
+                i = end;
+            }
+            _ => {
+                i = skip_json_value(message, i)?;
+            }
+        }
+        i = skip_ws(message, i);
+        match message.get(i) {
+            Some(&b',') => i = skip_ws(message, i + 1),
+            Some(&b'}') => break,
+            _ => return None,
+        }
+    }
+    has_id.then_some(barrier).flatten()
 }
 
 fn id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
@@ -132,4 +264,90 @@ pub fn event_params(sub: u64, seq: u64, events: &[Vec<u8>], dropped: u64) -> Vec
 
 pub fn resync_params(sub: u64, seq: u64) -> Vec<u8> {
     format!("{{\"sub\":{sub},\"seq\":{seq},\"resync\":true}}").into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn frame_config_barrier_classifies_standard_reordered_escaped_and_notification_frames() {
+        assert_eq!(
+            frame_config_barrier(
+                br#"{"jsonrpc":"2.0","id":1,"method":"config.apply","params":{}}"#
+            ),
+            Some(FrameConfigBarrier::Op)
+        );
+        assert_eq!(
+            frame_config_barrier(
+                br#"{"jsonrpc":"2.0","id":"2","method":"config.patch","params":{}}"#
+            ),
+            Some(FrameConfigBarrier::Op)
+        );
+        assert_eq!(
+            frame_config_barrier(br#"{"jsonrpc":"2.0","id":3,"method":"core.init"}"#),
+            Some(FrameConfigBarrier::Op)
+        );
+        assert_eq!(
+            frame_config_barrier(br#"{"jsonrpc":"2.0","id":4,"method":"config.sync"}"#),
+            Some(FrameConfigBarrier::Sync)
+        );
+        assert_eq!(
+            frame_config_barrier(
+                br#"{"jsonrpc":"2.0","id":5,"method":"proxies.list","params":{}}"#
+            ),
+            None
+        );
+        assert_eq!(
+            frame_config_barrier(br#"{"jsonrpc":"2.0","method":"config.apply","params":{}}"#),
+            None
+        );
+        assert_eq!(
+            frame_config_barrier(
+                br#"{"jsonrpc":"2.0","id":null,"method":"config.apply","params":{}}"#
+            ),
+            None
+        );
+        assert_eq!(
+            frame_config_barrier(br#"{"method":"config\u002eapply","id":6,"params":{}}"#),
+            Some(FrameConfigBarrier::Op)
+        );
+        assert_eq!(
+            frame_config_barrier(
+                br#"{"params":{"nested":{"a":"\"escaped}\""},"arr":[1,2,{"k":true}]},"method":"config.sync","id":7}"#
+            ),
+            Some(FrameConfigBarrier::Sync)
+        );
+        assert_eq!(frame_config_barrier(br#"[1,2,3]"#), None);
+        assert_eq!(frame_config_barrier(br#"{}"#), None);
+        assert_eq!(frame_config_barrier(br#"{"id":1,"method":42}"#), None);
+    }
+
+    #[test]
+    fn frame_config_barrier_exits_before_scanning_large_params_payload() {
+        let mut big_apply =
+            br#"{"jsonrpc":"2.0","id":10,"method":"config.apply","params":{"yaml":""#.to_vec();
+        big_apply.resize(big_apply.len() + 8 * 1024 * 1024, b'a');
+        big_apply.extend_from_slice(br#""}}"#);
+
+        let mut big_other =
+            br#"{"jsonrpc":"2.0","id":11,"method":"proxies.list","params":{"blob":""#.to_vec();
+        big_other.resize(big_other.len() + 8 * 1024 * 1024, b'b');
+        big_other.extend_from_slice(br#""}}"#);
+
+        let started = Instant::now();
+        for _ in 0..200 {
+            assert_eq!(
+                frame_config_barrier(&big_apply),
+                Some(FrameConfigBarrier::Op)
+            );
+            assert_eq!(frame_config_barrier(&big_other), None);
+        }
+        assert!(
+            started.elapsed().as_millis() < 50,
+            "prefix classification scanned large payload: {:?}",
+            started.elapsed()
+        );
+    }
 }
