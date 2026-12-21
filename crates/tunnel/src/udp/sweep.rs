@@ -20,14 +20,7 @@ pub(super) async fn scan(inner: Arc<Inner>) {
         let limit = u32::try_from(inner.live().udp_timeout.as_secs()).unwrap_or(u32::MAX);
         let idle = |since: u32| now.wrapping_sub(since) >= limit;
 
-        let mut expired_flows = Vec::new();
-        nat.flows.retain(|_, flow| {
-            let keep = !idle(flow.last_active.load(Ordering::Relaxed));
-            if !keep {
-                expired_flows.push((flow.clone(), flow.take_for_retire()));
-            }
-            keep
-        });
+        let expired_flows = nat.expire_idle_flows(now, limit);
         let expired_sessions: Vec<_> = nat
             .slots
             .iter()

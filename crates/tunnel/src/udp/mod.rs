@@ -206,6 +206,7 @@ struct Flow {
     phase: RwLock<FlowPhase>,
     pending: Mutex<Pending>,
     sniffed: Notify,
+    pending_sniff: AtomicBool,
     last_active: AtomicU32,
 }
 
@@ -218,8 +219,21 @@ impl Flow {
                 ..Pending::default()
             }),
             sniffed: Notify::new(),
+            pending_sniff: AtomicBool::new(false),
             last_active: AtomicU32::new(now),
         })
+    }
+
+    fn arm_pending_sniff(&self) {
+        self.pending_sniff.store(true, Ordering::Release);
+    }
+
+    fn is_pending_sniff(&self) -> bool {
+        self.pending_sniff.load(Ordering::Acquire)
+    }
+
+    fn take_pending_sniff(&self) -> bool {
+        self.pending_sniff.swap(false, Ordering::AcqRel)
     }
 
     fn check_ready(&self) -> ControlFlow<Option<(Arc<Session>, UdpTarget)>> {

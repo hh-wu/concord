@@ -389,9 +389,62 @@ async fn concurrent_pending_creation_and_ordinary_admission_maintain_max_flows()
         MAX_FLOWS + pending.len(),
         "ordinary admissions must still evict up to MAX_FLOWS live flows"
     );
-    for (id, flow) in pending {
-        let mut guard = SniffGuard::new(&inner.nat, true);
-        inner.nat.retire_pending_flow(&id, &flow, &mut guard);
+    for (id, flow) in &pending {
+        let mut guard = SniffGuard::new(&inner.nat, Some(&**flow));
+        inner.nat.retire_pending_flow(id, flow, &mut guard);
     }
+    assert_eq!(inner.nat.flows.len(), MAX_FLOWS);
+    assert_eq!(inner.nat.pending_sniff_count(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expiring_pending_flow_releases_sniff_count_before_ordinary_admission() {
+    let (_tunnel, inner) = inner();
+    for i in 0..MAX_FLOWS {
+        let id = FlowId {
+            src: SocketAddr::from(([10, 8, (i >> 8) as u8, (i & 0xff) as u8], 1000)),
+            conn: 0,
+            dst: Address::Socket(SocketAddr::from(([198, 51, 100, 4], 443))),
+        };
+        let _ = inner.nat.get_or_create_flow(id, pending_flow);
+    }
+
+    let pending_id = FlowId {
+        src: SocketAddr::from(([10, 9, 0, 1], 2000)),
+        conn: 0,
+        dst: Address::Socket(SocketAddr::from(([198, 51, 100, 5], 443))),
+    };
+    let FlowSlot::Created(flow) = inner
+        .nat
+        .get_or_create_pending_flow(pending_id.clone(), pending_flow)
+        .expect("pending flow")
+    else {
+        panic!("expected new pending flow");
+    };
+    let mut guard = SniffGuard::new(&inner.nat, Some(&*flow));
+    assert_eq!(inner.nat.pending_sniff_count(), 1);
+    assert_eq!(inner.nat.flows.len(), MAX_FLOWS + 1);
+
+    let expired = inner.nat.expire_idle_flows(60, 60);
+    assert_eq!(expired.len(), 1);
+    assert_eq!(inner.nat.pending_sniff_count(), 0);
+    assert_eq!(inner.nat.flows.len(), MAX_FLOWS);
+
+    let ordinary_id = FlowId {
+        src: SocketAddr::from(([10, 9, 0, 2], 2001)),
+        conn: 0,
+        dst: Address::Socket(SocketAddr::from(([198, 51, 100, 6], 443))),
+    };
+    let _ = inner
+        .nat
+        .get_or_create_flow(ordinary_id.clone(), pending_flow);
+    assert_eq!(inner.nat.flows.len(), MAX_FLOWS);
+    assert!(inner.nat.flows.contains_key(&ordinary_id));
+
+    inner
+        .nat
+        .retire_pending_flow(&pending_id, &flow, &mut guard);
+    drop(guard);
+    assert_eq!(inner.nat.pending_sniff_count(), 0);
     assert_eq!(inner.nat.flows.len(), MAX_FLOWS);
 }

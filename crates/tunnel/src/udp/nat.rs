@@ -77,29 +77,31 @@ pub(crate) struct UdpNat {
 
 pub(super) struct SniffGuard<'a> {
     nat: &'a UdpNat,
-    active: bool,
+    flow: Option<&'a Flow>,
 }
 
 impl<'a> SniffGuard<'a> {
-    pub(super) fn new(nat: &'a UdpNat, active: bool) -> Self {
-        Self { nat, active }
+    pub(super) fn new(nat: &'a UdpNat, flow: Option<&'a Flow>) -> Self {
+        Self { nat, flow }
     }
 
     fn is_active(&self) -> bool {
-        self.active
+        self.flow.is_some()
     }
 
-    fn release(&mut self) {
-        if self.active {
-            self.active = false;
-            self.nat.sniffing.fetch_sub(1, Ordering::AcqRel);
-        }
+    fn disarm(&mut self) -> Option<&'a Flow> {
+        self.flow.take()
     }
 }
 
 impl Drop for SniffGuard<'_> {
     fn drop(&mut self) {
-        self.release();
+        if let Some(flow) = self.flow.take()
+            && flow.is_pending_sniff()
+        {
+            let recency = lock(&self.nat.recency);
+            self.nat.release_pending_sniff_locked(&recency, flow);
+        }
     }
 }
 
@@ -145,6 +147,21 @@ impl UdpNat {
         flow.finish_retire(binding);
     }
 
+    #[cfg(test)]
+    pub(super) fn pending_sniff_count(&self) -> usize {
+        self.sniffing.load(Ordering::Acquire)
+    }
+
+    fn release_pending_sniff_locked(
+        &self,
+        _recency: &BTreeMap<u32, VecDeque<Recent>>,
+        flow: &Flow,
+    ) {
+        if flow.take_pending_sniff() {
+            self.sniffing.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     pub(super) fn retire_pending_flow(
         &self,
         id: &FlowId,
@@ -152,11 +169,12 @@ impl UdpNat {
         guard: &mut SniffGuard<'_>,
     ) {
         let binding = {
-            let _recency = lock(&self.recency);
+            let recency = lock(&self.recency);
             let binding = self
                 .take_flow(id, Arc::as_ptr(flow))
                 .map_or_else(|| flow.take_for_retire(), |(_, binding)| binding);
-            guard.release();
+            let pending = guard.disarm().unwrap_or(&**flow);
+            self.release_pending_sniff_locked(&recency, pending);
             binding
         };
         flow.finish_retire(binding);
@@ -191,6 +209,24 @@ impl UdpNat {
             }
         }
         session.inner.close();
+    }
+
+    pub(super) fn expire_idle_flows(
+        &self,
+        now: u32,
+        limit: u32,
+    ) -> Vec<(Arc<Flow>, Option<FlowBinding>)> {
+        let recency = lock(&self.recency);
+        let mut expired = Vec::new();
+        self.flows.retain(|_, flow| {
+            let keep = now.wrapping_sub(flow.last_active.load(Ordering::Relaxed)) < limit;
+            if !keep {
+                self.release_pending_sniff_locked(&recency, flow);
+                expired.push((flow.clone(), flow.take_for_retire()));
+            }
+            keep
+        });
+        expired
     }
 
     fn live_flows(&self) -> usize {
@@ -257,6 +293,7 @@ impl UdpNat {
                     })
                     .ok()?;
                 let flow = make_flow();
+                flow.arm_pending_sniff();
                 entry.insert(flow.clone());
                 Some(FlowSlot::Created(flow))
             }
@@ -271,7 +308,8 @@ impl UdpNat {
         };
         let victim = {
             let mut recency = lock(&self.recency);
-            guard.release();
+            let pending = guard.disarm().unwrap_or(&**flow);
+            self.release_pending_sniff_locked(&recency, pending);
             let present = self
                 .flows
                 .get(id)
@@ -514,7 +552,7 @@ pub(super) async fn establish(inner: Arc<Inner>, mut init: FlowInit) {
     let closing = init.epoch.closing.clone();
     let scope = init.scope.clone();
     let flow = init.flow.clone();
-    let mut sniff_guard = SniffGuard::new(&inner.nat, init.pending_sniff);
+    let mut sniff_guard = SniffGuard::new(&inner.nat, init.pending_sniff.then_some(&*flow));
     let set_up = async {
         finish_sniffing(&init.flow, &mut init.state).await;
         if !matches!(*read(&init.flow.phase), FlowPhase::Setting) {
