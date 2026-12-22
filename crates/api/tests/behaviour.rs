@@ -787,6 +787,61 @@ async fn a_port_that_cannot_be_bound_is_a_fault_in_the_engine_state_until_it_bin
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_config_patch_to_occupied_mixed_port_records_fault_until_free_patch() {
+    let rig = Rig::new().await;
+    let initial_port = port_to_bind_later();
+    rig.write_config(&format!(
+        "mixed-port: {initial_port}\nbind-address: 127.0.0.1\nrules:\n  - MATCH,DIRECT\n"
+    ));
+    rig.apply().await.unwrap();
+    rig.control.engine_start(Empty::default()).await.unwrap();
+
+    let occupied = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let busy_port = occupied.local_addr().unwrap().port();
+    rig.control
+        .config_patch(ConfigPatchParams {
+            mixed_port: Some(busy_port),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let watch_after_busy = rig
+        .control
+        .engine_state(EngineStateParams::default())
+        .await
+        .unwrap();
+    let busy_status = watch_after_busy.snapshot.unwrap();
+    assert_eq!(busy_status.state, EngineState::Running);
+    let [fault] = busy_status.faults.as_slice() else {
+        panic!("{:?}", busy_status.faults);
+    };
+    assert_eq!(fault.service, FaultService::Mixed);
+    assert_eq!(fault.reason, FaultReason::AddressInUse);
+    assert_eq!(fault.address, format!("127.0.0.1:{busy_port}"));
+
+    drop(occupied);
+    rig.control
+        .config_patch(ConfigPatchParams {
+            mixed_port: Some(port_to_bind_later()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let watch_after_free = rig
+        .control
+        .engine_state(EngineStateParams::default())
+        .await
+        .unwrap();
+    let free_status = watch_after_free.snapshot.unwrap();
+    assert_eq!(free_status.state, EngineState::Running);
+    assert!(free_status.faults.is_empty());
+
+    rig.control.engine_stop(Empty::default()).await.unwrap();
+    rig.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_engine_state_names_the_profile_listener_that_cannot_be_bound() {
     let rig = Rig::new().await;
     let taken = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
