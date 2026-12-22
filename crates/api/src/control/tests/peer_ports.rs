@@ -186,3 +186,93 @@ async fn a_hosts_table_is_refused_whole_before_anything_is_applied() {
     }
     rig.control.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_patch_enforces_controller_and_mixed_port_compatibility_with_tailscale_inbound() {
+    let rig = Rig::new(false).await;
+    let udp_port = port_to_bind_later();
+    let other_controller = format!("127.0.0.1:{}", port_to_bind_later());
+    std::fs::write(
+        rig.home.path().join("config.yaml"),
+        format!("{JOINED}mixed-port: 0\n"),
+    )
+    .unwrap();
+    rig.control
+        .config_apply_as(
+            Origin::Host,
+            ConfigApplyParams {
+                host: Some(HostSettings {
+                    external_controller: Some(String::new()),
+                    secret: Some(String::new()),
+                    ..HostSettings::default()
+                }),
+                tailscale_inbound: Some(TailscaleInbound {
+                    tcp: vec![rig.port.into()],
+                    udp: vec![udp_port.into()],
+                }),
+                ..ConfigApplyParams::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let err = rig
+        .control
+        .config_patch(ConfigPatchParams {
+            external_controller: Some(rig.address()),
+            secret: Some("should-not-adopt".to_owned()),
+            ..ConfigPatchParams::default()
+        })
+        .await
+        .expect_err("controller collides with tailscale inbound tcp port");
+    assert!(
+        err.message.contains("external-controller"),
+        "{}",
+        err.message
+    );
+    assert_eq!(rig.controller(), "");
+    assert_eq!(rig.control.external_controller().borrow().secret, "");
+
+    let err = rig
+        .control
+        .config_patch(ConfigPatchParams {
+            mixed_port: Some(rig.port),
+            ..ConfigPatchParams::default()
+        })
+        .await
+        .expect_err("mixed-port collides with tailscale inbound tcp port");
+    assert!(
+        err.message.contains(&format!("tcp port {}", rig.port)),
+        "{}",
+        err.message
+    );
+    assert_eq!(rig.control.engine.general().await.unwrap().mixed_port, 0);
+
+    rig.control
+        .config_patch(ConfigPatchParams {
+            mixed_port: Some(udp_port),
+            external_controller: Some(other_controller.clone()),
+            secret: Some("compat-secret".to_owned()),
+            ..ConfigPatchParams::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        rig.control.engine.general().await.unwrap().mixed_port,
+        udp_port
+    );
+    assert_eq!(rig.controller(), other_controller);
+    assert_eq!(
+        rig.control.external_controller().borrow().secret,
+        "compat-secret"
+    );
+    rig.host_apply(Some(other_controller.clone()), vec![rig.port.into()])
+        .await
+        .unwrap();
+
+    rig.host_apply(Some(rig.address()), Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(rig.controller(), rig.address());
+    rig.control.shutdown().await;
+}

@@ -279,14 +279,41 @@ impl Engine {
         request: UpdateRequest,
         on_committed: Option<super::OnCommitted>,
     ) -> Result<u64, Failure> {
+        self.update_with_controller(ticket, origin, request, None, on_committed)
+            .await
+    }
+
+    /// Like [`Self::update_with`], checking the patched listeners and the resolved controller
+    /// address against the active tailnet inbound ports under the config admission lock.
+    pub async fn update_with_controller(
+        self: &Arc<Self>,
+        ticket: LifeTicket,
+        origin: Origin,
+        request: UpdateRequest,
+        controller: Option<super::peer_ports::ControllerAddress>,
+        on_committed: Option<super::OnCommitted>,
+    ) -> Result<u64, Failure> {
         let state = self.admitted(ticket).await?;
-        if state.is_none() {
+        let Some(applied) = state.as_ref() else {
             return Err(Failure::core("config is not applied"));
+        };
+        let mut candidate_general = applied.general.clone();
+        if let Some(port) = request.mixed_port {
+            candidate_general.mixed_port = port;
         }
+        let checked_controller = controller.map(|read| read(&candidate_general));
+        let effective_controller = checked_controller
+            .as_deref()
+            .unwrap_or(&candidate_general.external_controller);
+        super::peer_ports::refuse_own_ports_for_general(
+            applied,
+            &candidate_general,
+            effective_controller,
+        )?;
         let engine = Arc::clone(self);
         self.hand_over(async move {
             Ok(engine
-                .commit_update(state, origin, request, on_committed)
+                .commit_update(state, origin, request, checked_controller, on_committed)
                 .await)
         })
         .await
@@ -297,6 +324,7 @@ impl Engine {
         mut state: tokio::sync::OwnedMutexGuard<Option<Applied>>,
         origin: Origin,
         mut request: UpdateRequest,
+        controller: Option<String>,
         on_committed: Option<super::OnCommitted>,
     ) -> u64 {
         let applied = state.as_mut().expect("checked before the hand-over");
@@ -401,7 +429,7 @@ impl Engine {
         if let Some(on_committed) = on_committed {
             on_committed(Outcome::Installed {
                 general: &applied.general,
-                controller: None,
+                controller: controller.as_deref(),
             });
         }
         *seq

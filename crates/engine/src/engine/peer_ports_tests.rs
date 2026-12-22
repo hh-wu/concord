@@ -273,3 +273,70 @@ async fn the_controller_is_asked_about_the_config_that_will_be_in_force() {
     assert_eq!(*lock(&seen), "127.0.0.1:19091");
     rig.engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn live_update_refuses_conflicting_mixed_port_and_controller() {
+    let rig = Rig::new(false).await;
+    let admission = PeerAdmission {
+        host_ports: ports(&[19090, 17890], &[17891]),
+        ..controller_at("")
+    };
+    rig.apply(
+        "mixed-port: 0\n".to_owned().as_str(),
+        PeerAdmission::default(),
+    )
+    .await
+    .unwrap();
+    rig.apply(&format!("{JOINED}mixed-port: 0\n"), admission)
+        .await
+        .unwrap();
+
+    let ticket = rig.engine.life_ticket().unwrap();
+    let err = rig
+        .engine
+        .update_with_controller(
+            ticket,
+            Origin::Host,
+            crate::UpdateRequest::default(),
+            Some(Box::new(|_| "127.0.0.1:19090".to_owned())),
+            None,
+        )
+        .await
+        .map(drop);
+    refused(err, "external-controller");
+
+    let ticket = rig.engine.life_ticket().unwrap();
+    let err = rig
+        .engine
+        .update_with_controller(
+            ticket,
+            Origin::Host,
+            crate::UpdateRequest {
+                mixed_port: Some(17890),
+                ..crate::UpdateRequest::default()
+            },
+            Some(Box::new(|_| String::new())),
+            None,
+        )
+        .await
+        .map(drop);
+    refused(err, "tcp port 17890");
+    assert_eq!(rig.engine.general().await.unwrap().mixed_port, 0);
+
+    let ticket = rig.engine.life_ticket().unwrap();
+    rig.engine
+        .update_with_controller(
+            ticket,
+            Origin::Host,
+            crate::UpdateRequest {
+                mixed_port: Some(17891),
+                ..crate::UpdateRequest::default()
+            },
+            Some(Box::new(|_| "127.0.0.1:19091".to_owned())),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rig.engine.general().await.unwrap().mixed_port, 17891);
+    rig.engine.shutdown().await;
+}

@@ -390,12 +390,14 @@ impl Control {
         request: UpdateRequest,
         host: HostSettings,
     ) -> Result<ChangeSeq, ApiError> {
+        let controller = self.controller_address(&host, false);
         let seq = self
             .engine
-            .update_with(
+            .update_with_controller(
                 ticket,
                 origin,
                 request,
+                Some(controller),
                 Some(self.on_committed(ticket, host, false)),
             )
             .await
