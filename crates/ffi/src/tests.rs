@@ -847,6 +847,11 @@ fn config_sync_waits_for_earlier_apply_queued_before_engine_dispatch() {
     assert!(native_rx.recv_timeout(Duration::from_millis(40)).is_err());
 
     send_cancel(&local_hub, flutter_s, 41);
+    send_rpc(&local_hub, flutter_s, 42, "core.capabilities", json!({}));
+    let cancel_barrier: Value =
+        serde_json::from_slice(&flutter_rx.recv_timeout(WAIT).unwrap()).unwrap();
+    assert_eq!(cancel_barrier["id"], 42, "{cancel_barrier}");
+    assert!(cancel_barrier.get("result").is_some(), "{cancel_barrier}");
     resume_a2.send(()).unwrap();
     let reply_a2: Value = serde_json::from_slice(&flutter_rx.recv_timeout(WAIT).unwrap()).unwrap();
     assert_eq!(reply_a2["id"], 40, "{reply_a2}");
