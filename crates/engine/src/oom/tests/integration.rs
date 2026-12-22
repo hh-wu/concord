@@ -169,12 +169,16 @@ async fn severe_reclaim_resets_outbounds_and_drains_pools_with_watchdog_disabled
     assert!(!fx.engine.watchdog_config().is_some_and(|cfg| cfg.enabled));
     let resets = fx.install_spy_outbounds();
     let tun_pool = concord_tun::testing::registered_chunk_pool();
+    let packet_pool = concord_proxy::stack::registered_packet_pool();
     seed_all_pools(&tun_pool);
+    packet_pool.seed_cached();
+    assert!(packet_pool.retained_bytes() > 0);
 
     fx.engine.reclaim_severe_memory();
 
     assert!(resets.load(Ordering::SeqCst) > 0);
     assert_all_pools_drained(&tun_pool);
+    assert_eq!(packet_pool.retained_bytes(), 0);
     fx.engine.shutdown().await;
 }
 
@@ -588,6 +592,70 @@ async fn host_pressure_level_two_trims_pools_without_disrupting_live_hysteria2_q
         .unwrap()
         .unwrap();
     assert_eq!(&tcp_reply, b"quic-tcp-r");
+
+    assert!(
+        !client_fx
+            .engine
+            .watchdog_config()
+            .is_some_and(|cfg| cfg.enabled)
+    );
+    seed_all_pools(&tun_pool);
+    packet_pool.seed_cached();
+    assert!(packet_pool.retained_bytes() > 0);
+    client_fx.engine.reclaim_severe_memory();
+    assert_all_pools_drained(&tun_pool);
+    assert_eq!(packet_pool.retained_bytes(), 0);
+
+    let severe_tcp = tokio::time::timeout(PATIENCE, tcp_stream.read_u8())
+        .await
+        .unwrap();
+    assert!(
+        severe_tcp.is_err(),
+        "Explicit severe memory reclaim must tear down active Hysteria2 QUIC stream"
+    );
+    let mut rx_severe_udp = PacketBuf::take();
+    let severe_udp = tokio::time::timeout(
+        PATIENCE,
+        std::future::poll_fn(|cx| udp_session.poll_recv(cx, &mut rx_severe_udp)),
+    )
+    .await
+    .unwrap();
+    assert!(
+        severe_udp.is_err(),
+        "Explicit severe memory reclaim must tear down active Hysteria2 UDP association"
+    );
+
+    drop(tcp_stream);
+    drop(udp_session);
+    let mut tcp_stream = tokio::time::timeout(PATIENCE, outbound.connect(&dial, &tcp_dst))
+        .await
+        .unwrap()
+        .unwrap();
+    tcp_stream.write_all(b"quic-tcp-s").await.unwrap();
+    tokio::time::timeout(PATIENCE, tcp_stream.read_exact(&mut tcp_reply))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(&tcp_reply, b"quic-tcp-s");
+
+    let udp_session = tokio::time::timeout(PATIENCE, outbound.associate(&dial, &udp_dst))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut tx_pkt_s = PacketBuf::from_slice(b"quic-udp-s");
+    tokio::time::timeout(PATIENCE, udp_session.send(&mut tx_pkt_s, &udp_dst))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut rx_pkt_s = PacketBuf::take();
+    tokio::time::timeout(
+        PATIENCE,
+        std::future::poll_fn(|cx| udp_session.poll_recv(cx, &mut rx_pkt_s)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(rx_pkt_s.as_slice(), b"quic-udp-s");
 
     let source = ControllableSource::new(false, sample(10 * MIB, None));
     let (watchdog, tracker) = client_fx.watchdog(source.clone());
